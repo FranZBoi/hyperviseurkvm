@@ -8,6 +8,8 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
 
 #define MACHINE_TYPE 0
 
@@ -40,10 +42,94 @@ int main(int argc, char** argv){
     .guest_phys_addr = 0,
     // MUST be aligned to a page boundary (4 KB)
     .memory_size = ram_size , // MUST be a multiple of a page size (4 KB)
-    .userspace_addr = (uint64_t) memreg,
+    .userspace_addr = (uint64_t)mem,
     .flags = 0
     };
-    if ( ioctl(vmfd , KVM_SET_USER_MEMORY_REGION , &mem) < 0) err (1 , " Error : KVM_SET_USER_MEMORY_REGION : ");
+    if ( ioctl(vmfd , KVM_SET_USER_MEMORY_REGION , &memreg) < 0) err (1 , " Error : KVM_SET_USER_MEMORY_REGION : ");
+
+    // Creating VCPU
+    int vcpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
+    if (vcpufd < 0)
+        err(1, "Error: KVM_CREATE_VCPU");
+
+    int vcpu_mmap_sz = ioctl(kvmfd, KVM_GET_VCPU_MMAP_SIZE, NULL);
+    if (vcpu_mmap_sz < 0)
+        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE");
+
+    if (vcpu_mmap_sz < sizeof(struct kvm_run))
+        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE unexpectedly small");
+
+    struct kvm_run *run = mmap(NULL, vcpu_mmap_sz,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED, vcpufd, 0);
+    if (!run)
+        err(1, "Error: Failed to mmap vCPU");
+
+    // initialize vCPU registers
+    struct kvm_sregs sregs;
+
+    if (ioctl(vcpufd, KVM_GET_SREGS, &sregs) < 0)
+        err(1, "Error: KVM_GET_SREGS");
+
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    sregs.ds.base = 0;
+    sregs.ds.selector = 0;
+    sregs.es.base = 0;
+    sregs.es.selector = 0;
+    sregs.ss.base = 0;
+    sregs.ss.selector = 0;
+
+    if (ioctl(vcpufd, KVM_SET_SREGS, &sregs) < 0)
+        err(1, "Error: KVM_SET_SREGS");
+    
+    // instruction pointer 
+    struct kvm_regs regs ;
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = 0;
+    regs.rsp = ram_size;
+    regs.rflags = 0x2;
+    if (ioctl(vcpufd, KVM_SET_REGS, &regs) < 0)
+        err(1 , "Error : KVM_SET_REGS : ");
+
+    bool done = false;
+    while (!done) {
+        // Runs the vCPU until encountering a VM_EXIT (blocking call)
+        if (ioctl(vcpufd, KVM_RUN, NULL) < 0)
+            err(1, "Error: KVM_RUN");
+
+        switch (run->exit_reason) {  // See struct kvm_run in "(6) Create a vCPU"
+        case KVM_EXIT_IO:
+            // Encountered a Port-Mapped I/O (PMIO) VM exit
+            // Handle guest I/O here (e.g., reading/writing to emulated devices)
+            break;
+
+        case KVM_EXIT_MMIO:
+            // Encountered a Memory-Mapped I/O (MMIO) VM exit
+            // Handle guest memory access to device-mapped regions here
+            break;
+
+        case KVM_EXIT_HLT:
+            printf("Encountered HLT instruction\n");
+            done = true;
+            break;
+
+        case KVM_EXIT_SHUTDOWN:
+        case KVM_EXIT_FAIL_ENTRY:
+        case KVM_EXIT_INTERNAL_ERROR:
+        default:
+            fprintf(stderr, "KVM error or unexpected exit: %d\n", run->exit_reason);
+            done = true;
+            break;
+        }
+    }
+
+    printf("Registering memory region:\n");
+    printf(" slot = %u\n", memreg.slot);
+    printf(" guest_phys_addr = 0x%llx\n", memreg.guest_phys_addr);
+    printf(" memory_size = %llu\n", memreg.memory_size);
+    printf(" userspace_addr = %p\n", (void*)memreg.userspace_addr);
+
 
     close(kvmfd);
 }
