@@ -13,6 +13,19 @@
 
 #define MACHINE_TYPE 0
 
+typedef enum {
+    INIT,
+    DLAB_SET,
+    DIVISOR_SET,
+    NORMAL_TX,
+    LOOPBACK_TEST,
+    DONE
+}uart_state_t;
+
+typedef struct {
+    uart_state_t state;
+} uart;
+
 int main(int argc, char** argv){
 
     if(argc<=1){
@@ -110,7 +123,7 @@ int main(int argc, char** argv){
             break;
 
         case KVM_EXIT_HLT:
-            printf("Encountered HLT instruction\n");
+            printf("Encountered HLT instruction\n");    
             done = true;
             break;
 

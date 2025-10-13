@@ -9,6 +9,7 @@ void guest_main() {
     idt_init();  // Initialize interrupt subsystem
     sti();       // Enable hardware interrupts
 
+    init_serial();
     print("Si ça se print je te suce\n");
 
     halt();
@@ -48,6 +49,6 @@ void write_serial(char a) {
 
 void print(char* string){
     for (const char *p = string; *p != '\0'; p++){
-        write_serial(*p);
+        write_serial(*p);   
     }
 }
