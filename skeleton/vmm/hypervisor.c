@@ -14,17 +14,29 @@
 #define MACHINE_TYPE 0
 
 typedef enum {
-    INIT,
-    DLAB_SET,
-    DIVISOR_SET,
-    NORMAL_TX,
-    LOOPBACK_TEST,
-    DONE
-}uart_state_t;
+    OP_WRITE_EQUAL,
+    OP_READ_INJECT,
+    OP_EMUL_END
+} op_t;
 
-typedef struct {
-    uart_state_t state;
-} uart;
+typedef struct state_t
+{
+    op_t op;               // Type of expected operation
+    uint16_t port;         // PMIO address
+    uint64_t value;        // Expected waiting value to write or to read
+    uint8_t size;          // Size in bytes
+    void (*user_fn)(void); // Optionnal callback function (or NULL)
+} state_t;
+
+state_t states[] = {
+    { OP_WRITE_EQUAL,  0x3C2, 0x67,   1, NULL },
+    { OP_WRITE_EQUAL,  0x3C4, 0xF02,  2, NULL },
+    { OP_WRITE_EQUAL,  0x3CE, 0x0506, 2, NULL },
+    { OP_READ_INJECT,  0x3DA, 0x80,   1, NULL },
+    { OP_WRITE_EQUAL,  0x3C0, 0x20,   1, NULL },
+    { OP_WRITE_EQUAL,  0x3C5, 0x0F,   1, NULL },
+    { OP_EMUL_END,     0x0000, 0x0000, 0, NULL }
+};
 
 int main(int argc, char** argv){
 
