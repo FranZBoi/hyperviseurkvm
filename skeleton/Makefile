@@ -16,7 +16,7 @@ vmm:
 
 # Run the hypervisor, loading guest.bin
 run: all
-	./vmm/hypervisor 4096 ./guest/guest.bin
+	./vmm/hypervisor 40960 ./guest/guest.bin
 
 # Clean everything
 clean:

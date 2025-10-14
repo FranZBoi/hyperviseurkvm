@@ -1,5 +1,6 @@
 {
     "files.associations": {
-        "mman.h": "c"
+        "mman.h": "c",
+        "pmio.h": "c"
     }
 }
