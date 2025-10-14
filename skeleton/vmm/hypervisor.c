@@ -154,11 +154,10 @@ int main(int argc, char **argv) {
 
             case KVM_EXIT_MMIO:
                 // Memory-Mapped I/O (MMIO)
-                printf("On est la \n");
                 break;
 
             case KVM_EXIT_HLT:
-                printf("Encountered HLT instruction\n");
+                munmap(mem, ram_size);
                 done = true;
                 break;
 
@@ -172,11 +171,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    /*
     printf("Registering memory region:\n");
     printf(" slot = %u\n", memreg.slot);
     printf(" guest_phys_addr = 0x%llx\n", memreg.guest_phys_addr);
     printf(" memory_size = %llu\n", memreg.memory_size);
     printf(" userspace_addr = %p\n", (void *)memreg.userspace_addr);
+    */
 
     close(kvmfd);
     return 0;
@@ -200,6 +201,7 @@ void serial_io_handler(const struct kvm_run *run) {
                 for (unsigned int i = 0; i < run->io.count; i++) {
                     printf("%c", value[i]);
                 }
+                return;
             }
         }
     }
@@ -219,9 +221,7 @@ void serial_io_handler(const struct kvm_run *run) {
                     break;
             }
 
-            printf("PMIO guest write: size=%d port=0x%x value=0x%x\n",
-                    run->io.size, run->io.port, value);
-            state++;
+            //printf("PMIO guest write: size=%d port=0x%x value=0x%x\n",run->io.size, run->io.port, value);
         }
     } else if (actual_state.op == OP_READ_INJECT) {
         if (run->io.direction == KVM_EXIT_IO_IN) {
@@ -236,13 +236,11 @@ void serial_io_handler(const struct kvm_run *run) {
                     break;
             }
 
-            printf("PMIO guest read: port=0x%x size=%d [value injected by VMM=%lu]\n",
-                    run->io.port, run->io.size, actual_state.value);
+            //printf("PMIO guest read: port=0x%x size=%d [value injected by VMM=%lu]\n",run->io.port, run->io.size, actual_state.value);
         }
     } else if (actual_state.op == OP_EMUL_END) {
         COM1_config_done = 1;
     }
-    printf("%d\n", state);
     state++;
     return;
 }

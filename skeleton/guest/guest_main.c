@@ -15,7 +15,7 @@ void guest_main() {
     sti();       // Enable hardware interrupts
 
     init_serial();
-    print("Si ça se print je te suce\n");
+    print("facile ce sport\n");
 
     halt();
 }
