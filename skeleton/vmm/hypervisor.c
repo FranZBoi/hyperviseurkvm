@@ -10,27 +10,27 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include "serial_handler.h"
+#include "state_machine.h"
 
 #define MACHINE_TYPE 0
 #define PORT 0x3F8 // COM1
 
-void serial_io_handler(const struct kvm_run *run);
-
 typedef enum {
-    OP_WRITE_EQUAL,
-    OP_READ_INJECT,
-    OP_EMUL_END
-} op_t;
+    SERIAL_CONFIG,
+    GRAPHIC_CONFIG,
+    NO_CONFIG
+} config_t;
 
-typedef struct state_t {
-    op_t op;               // Type of expected operation
-    uint16_t port;         // PMIO address
-    uint64_t value;        // Expected waiting value to write or to read
-    uint8_t size;          // Size in bytes
-    void (*user_fn)(void); // Optional callback function (or NULL)
-} state_t;
+typedef struct {
+    config_t config;
+} current_config_t;
 
-state_t states[] = {
+state_t graphic_states[] = {
+    // Machine à états pour la config graphique
+};
+
+state_t serial_states[] = {
     { OP_WRITE_EQUAL,  PORT + 1, 0x00, 1, NULL }, // Disable all interrupts
     { OP_WRITE_EQUAL,  PORT + 3, 0x80, 1, NULL }, // Enable DLAB (set baud rate divisor)
     { OP_WRITE_EQUAL,  PORT + 0, 0x03, 1, NULL }, // Divisor low byte (38400 baud)
@@ -46,7 +46,7 @@ state_t states[] = {
 };
 
 int state = 0;
-int COM1_config_done = 0;
+bool COM1_config_done = 0;
 
 int main(int argc, char **argv) {
     if (argc <= 1) {
@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
         switch (run->exit_reason) { // See struct kvm_run in "(6) Create a vCPU"
             case KVM_EXIT_IO:
                 // Port-Mapped I/O (PMIO)
-                serial_io_handler(run);
+                serial_io_handler(run, serial_states, &state, &COM1_config_done);
                 break;
 
             case KVM_EXIT_MMIO:
@@ -171,76 +171,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /*
-    printf("Registering memory region:\n");
-    printf(" slot = %u\n", memreg.slot);
-    printf(" guest_phys_addr = 0x%llx\n", memreg.guest_phys_addr);
-    printf(" memory_size = %llu\n", memreg.memory_size);
-    printf(" userspace_addr = %p\n", (void *)memreg.userspace_addr);
-    */
-
     close(kvmfd);
     return 0;
-}
-
-void serial_io_handler(const struct kvm_run *run) {
-    state_t actual_state = states[state];
-
-    if (COM1_config_done) {
-        if (run->exit_reason == KVM_EXIT_IO) {
-            // Lecture du registre COM1 + 5 (LSR)
-            if (run->io.direction == KVM_EXIT_IO_IN && run->io.port == PORT + 5) {
-                uint8_t *value = (uint8_t *)run + run->io.data_offset;
-                *value = 0x60;
-                return;
-            }
-
-            // Écriture vers le port COM1
-            if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == PORT) {
-                uint8_t *value = (uint8_t *)run + run->io.data_offset;
-                for (unsigned int i = 0; i < run->io.count; i++) {
-                    printf("%c", value[i]);
-                }
-                return;
-            }
-        }
-    }
-
-    if (actual_state.op == OP_WRITE_EQUAL) {
-        if (run->io.direction == KVM_EXIT_IO_OUT) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
-
-            switch (run->io.size) {
-                case 1: value = *(uint8_t *)addr; break;
-                case 2: value = *(uint16_t *)addr; break;
-                case 4: value = *(uint32_t *)addr; break;
-                default:
-                    fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
-                    value = 0;
-                    break;
-            }
-
-            //printf("PMIO guest write: size=%d port=0x%x value=0x%x\n",run->io.size, run->io.port, value);
-        }
-    } else if (actual_state.op == OP_READ_INJECT) {
-        if (run->io.direction == KVM_EXIT_IO_IN) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-
-            switch (run->io.size) {
-                case 1: *addr = actual_state.value; break;
-                case 2: *((uint16_t *)addr) = actual_state.value; break;
-                case 4: *((uint32_t *)addr) = actual_state.value; break;
-                default:
-                    fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
-                    break;
-            }
-
-            //printf("PMIO guest read: port=0x%x size=%d [value injected by VMM=%lu]\n",run->io.port, run->io.size, actual_state.value);
-        }
-    } else if (actual_state.op == OP_EMUL_END) {
-        COM1_config_done = 1;
-    }
-    state++;
-    return;
 }
