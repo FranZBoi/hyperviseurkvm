@@ -1,5 +1,7 @@
 {
     "files.associations": {
-        "state_machine.h": "c"
+        "state_machine.h": "c",
+        "serial_handler.h": "c",
+        "mman.h": "c"
     }
 }

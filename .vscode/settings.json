@@ -1,6 +1,8 @@
 {
     "files.associations": {
         "mman.h": "c",
-        "pmio.h": "c"
+        "pmio.h": "c",
+        "state_machine.h": "c",
+        "serial_handler.h": "c"
     }
 }

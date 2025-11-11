@@ -19,14 +19,14 @@ void serial_io_handler(const struct kvm_run *run, state_t* states,int *state, bo
     if (COM1_config_done) {
         if (run->exit_reason == KVM_EXIT_IO) {
             // Lecture du registre COM1 + 5 (LSR)
-            if (run->io.direction == KVM_EXIT_IO_IN && run->io.port == PORT + 5) {
+            if (run->io.direction == KVM_EXIT_IO_IN && run->io.port == COM1_PORT + 5) {
                 uint8_t *value = (uint8_t *)run + run->io.data_offset;
                 *value = 0x60;
                 return;
             }
 
             // Écriture vers le port COM1
-            if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == PORT) {
+            if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == COM1_PORT) {
                 uint8_t *value = (uint8_t *)run + run->io.data_offset;
                 for (unsigned int i = 0; i < run->io.count; i++) {
                     printf("%c", value[i]);
