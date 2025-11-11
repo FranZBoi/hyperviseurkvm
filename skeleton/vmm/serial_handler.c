@@ -26,7 +26,7 @@ void serial_io_handler(const struct kvm_run *run, state_t* states,int *state, bo
             }
 
             // Écriture vers le port COM1
-            if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == COM1_PORT) {
+            if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == COM1_PORT && actual_state.op == OP_EMUL_END) {
                 uint8_t *value = (uint8_t *)run + run->io.data_offset;
                 for (unsigned int i = 0; i < run->io.count; i++) {
                     printf("%c", value[i]);
