@@ -17,5 +17,8 @@ void guest_main() {
     init_serial();
     print("facile ce sport\n");
 
+    gpu_init_mode(800, 600, 60);
+    gpu_putpixel(10, 20, 0x00FF00FF); // pixel violet
+
     halt();
 }

@@ -6,7 +6,7 @@
 typedef enum {
     OP_WRITE_EQUAL,
     OP_READ_INJECT,
-    OP_EMUL_END
+    OP_EMUL_END,
 } op_t;
 
 typedef struct state_t {

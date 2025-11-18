@@ -24,25 +24,32 @@
 // Base data register on primary bus (write-only)
 #define DATA_BASE_REG 0x1F0
 
+// FRAMEBUFFER
+#define FRAMEBUFFER_PHYS_ADDR 0xE0000000
+#define FRAMEBUFFER_SIZE (1920 * 1080 * 3)
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_rate; // Hz
+} gfx_mode_t;
+
 typedef struct {
     struct kvm_run *run;
     int vcpufd;
 } thread_input_t;
-    
-typedef enum {
-    SERIAL_CONFIG,
-    GRAPHIC_CONFIG,
-    NO_CONFIG
-} config_t;
 
-typedef struct {
-    config_t config;
-} current_config_t;
+gfx_mode_t gfx_mode = {};
+volatile int graphic_state = 0;
 
 state_t graphic_states[] = {
     // Machine à états pour la config graphique
-    { OP_WRITE_EQUAL,  CMD_REG, 0x00, 1, NULL },        // Activer l'affichage graphique
-    { OP_EMUL_END,  DATA_BASE_REG, NULL, 2, NULL },     // Affichage graphique
+    { OP_WRITE_EQUAL,  CMD_REG,        0x00, 1, NULL },        // Activer l'affichage graphique
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // width
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // height
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // refresh rate
+    { OP_GRAPHIC_READY,  STATUS_REG, GPU_STATUS_READY, 1, NULL }, // Ready
+    { OP_EMUL_END,     DATA_BASE_REG,  NULL, 1, NULL },     // Affichage graphique
 };
 
 state_t serial_states[] = {
@@ -61,8 +68,11 @@ state_t serial_states[] = {
 };
 
 int serial_state = 0;
-int graphic_state = 0;
+volatile int graphic_state = 0;
 bool COM1_config_done = 0;
+bool graphic_created = false;
+
+gfx_context_t *ctxt = NULL;
     
 void *vCPU_thread(void *arg) {
     thread_input_t *args = (thread_input_t *)arg;
@@ -102,8 +112,9 @@ void *vCPU_thread(void *arg) {
                                 break;
                         }
 
-                        if(value == 0){
+                        if(value == 1){
                             // Lancer l'affichage
+                            printf("Affichage lancé\n");
                             graphic_state++;
                         }
                     }
@@ -130,6 +141,54 @@ void *vCPU_thread(void *arg) {
         }
     }
 }
+
+uint8_t* allocate_framebuffer(int vmfd) {
+
+    uint8_t* framebuffer = mmap(NULL, FRAMEBUFFER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if(framebuffer == MAP_FAILED) {
+        perror("Failed to allocate framebuffer");
+        exit(1);
+    }
+
+    // Mapper la mémoire dans KVM pour le guest, adresse choisie fixe (ex: 0xE0000000)
+    struct kvm_userspace_memory_region fb_memreg = {
+        .slot = 1,
+        .guest_phys_addr = 0xE0000000, // Adresse du framebuffer exposée au guest
+        .memory_size = FRAMEBUFFER_SIZE,
+        .userspace_addr = (uint64_t)framebuffer,
+        .flags = 0,
+    };
+
+    if(ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &fb_memreg) < 0) {
+        perror("Failed to set framebuffer region");
+        exit(1);
+    }
+    
+    return framebuffer;
+}
+
+void update_display_data(uint8_t *fb, gfx_context_t *ctxt) {
+    
+    for (int y = 0; y < gfx_mode.height; y++) {
+        for (int x = 0; x < gfx_mode.width; x++) {
+            int index = (y * gfx_mode.width + x) * 3;
+            uint8_t r = fb[index];
+            uint8_t g = fb[index + 1];
+            uint8_t b = fb[index + 2];
+            
+            pixel_t color;
+            color.r = r;
+            color.g = g;
+            color.b = b;
+            color.a = 0xFF; 
+            
+            gfx_background_putpixel(ctxt, x, y, color);
+        }
+    }
+    gfx_background_update(ctxt);
+    gfx_present(ctxt);
+}
+
 
 int main(int argc, char **argv) {
     if (argc <= 1) {
@@ -223,6 +282,13 @@ int main(int argc, char **argv) {
     read(fd, mem, ram_size);
     close(fd);
 
+    // Graphic setup
+    gfx_mode.height = 640;
+    gfx_mode.width = 480;
+    gfx_mode.refresh_rate = 60;
+
+    uint8_t* framebuffer = allocate_framebuffer(vmfd);
+
     // Thread for vCPU
     pthread_t vCPU_th;
     thread_input_t args = { .run = run, .vcpufd = vcpufd };
@@ -232,35 +298,20 @@ int main(int argc, char **argv) {
     bool done = false;
     while (!done) {
         state_t actual_state = graphic_states[graphic_state];
-        // Affichage graphique
+        // Affichage graphique;
         if(actual_state.op == OP_EMUL_END){ 
-            // Boucle de l'affichage graphique
-            if (run->mmio.is_write) {  // See struct kvm_run in "(6) Create a vCPU"
-                int bytes_written = run->mmio.len;
-                uint32_t value;
+            
+            if(!graphic_created){
+                printf("Démarrage de l'affichage\n");
+                ctxt = gfx_create("test", gfx_mode.width, gfx_mode.height);
+                graphic_created = true;
+            }else{
+                // Lecture du framebuffer
+                update_display_data(framebuffer, ctxt); 
 
-                switch (bytes_written) {
-                    case 1:  // Retrieve the 8-bit value written by the guest
-                        value = *((uint8_t *) run->mmio.data);
-                        break;
-
-                    case 2:  // Retrieve the 16-bit value written by the guest
-                        value = *((uint16_t *) run->mmio.data);
-                        break;
-
-                    case 4:  // Retrieve the 32-bit value written by the guest
-                        value = *((uint32_t *) run->mmio.data);
-                        break;
-
-                    default:
-                        fprintf(stderr, "Unsupported size in KVM_EXIT_MMIO\n");
-                        value = 0;
-                }
-
-                printf("MMIO guest write: addr=0x%llx value=0x%x len=%d\n",
-                    run->mmio.phys_addr,
-                    value,
-                    bytes_written);
+                // Refresh rate
+                unsigned int delay_us = 1000000 / gfx_mode.refresh_rate;
+                usleep(delay_us);
             }
         }
     }
