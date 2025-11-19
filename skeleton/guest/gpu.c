@@ -24,7 +24,9 @@ void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz) {
 }
 
 void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb) {
-    volatile uint32_t *fb = (volatile uint32_t *)GPU_FB_ADDR;
-    uint32_t offset = y * gpu_mode.width + x;
-    fb[offset] = rgb;
+    volatile uint8_t *fb = (volatile uint8_t *)GPU_FB_ADDR;
+    uint32_t offset = (y * gpu_mode.width + x) * 3;
+    fb[offset + 0] = (rgb >> 16) & 0xFF;  // R
+    fb[offset + 1] = (rgb >> 8)  & 0xFF;  // G
+    fb[offset + 2] = (rgb      ) & 0xFF;  // B
 }

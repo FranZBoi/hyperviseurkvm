@@ -26,7 +26,7 @@
 
 // FRAMEBUFFER
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
-#define FRAMEBUFFER_SIZE (640 * 480 * 4)
+#define FRAMEBUFFER_SIZE (640 * 480 * 3)
 
 typedef struct {
     uint32_t width;
@@ -183,25 +183,20 @@ uint8_t* allocate_framebuffer(int vmfd) {
 }
 
 void update_display_data(uint8_t *fb, gfx_context_t *ctxt) {
-    uint32_t *buf32 = (uint32_t *)fb;
-
     for (int y = 0; y < gfx_mode.height; y++) {
         for (int x = 0; x < gfx_mode.width; x++) {
-            uint32_t px = buf32[y * gfx_mode.width + x];
-
-            pixel_t color;
-            color.r = (px >> 16) & 0xFF;
-            color.g = (px >> 8)  & 0xFF;
-            color.b = (px) & 0xFF;
-            color.a = 0xFF;
-
+            int index = (y * gfx_mode.width + x) * 3;
+            uint8_t r = fb[index + 0];
+            uint8_t g = fb[index + 1];
+            uint8_t b = fb[index + 2];
+            
+            pixel_t color = { .b = b, .g = g, .r = r, .a = 0xFF };
             gfx_background_putpixel(ctxt, x, y, color);
         }
     }
     gfx_background_update(ctxt);
     gfx_present(ctxt);
 }
-
 
 int main(int argc, char **argv) {
     if (argc <= 1) {
