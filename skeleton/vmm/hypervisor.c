@@ -26,13 +26,34 @@
 
 // FRAMEBUFFER
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
-#define FRAMEBUFFER_SIZE (640 * 480 * 3)
+
+static inline size_t compute_framebuffer_size(uint32_t width, uint32_t height) {
+    size_t size = width * height * 3;  // 24 bpp
+    // Arrondir au multiple de 4KB supérieur
+    size_t page_size = 4096;
+    return ((size + page_size - 1) / page_size) * page_size;
+}
+
 
 typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t refresh_rate; // Hz
 } gfx_mode_t;
+
+static const gfx_mode_t SUPPORTED_MODES[] = {
+    { 640,  400,  60 },
+    { 640,  480,  60 },
+    { 800,  600,  60 },
+    { 800,  600,  75 },
+    { 1024, 768,  60 },
+    { 1024, 768,  75 },
+    { 1280, 800,  60 },
+    { 1600, 1200, 60 },
+    { 1920, 1080, 60 },
+};
+
+#define NUM_SUPPORTED_MODES (sizeof(SUPPORTED_MODES) / sizeof(SUPPORTED_MODES[0]))
 
 typedef struct {
     struct kvm_run *run;
@@ -43,12 +64,12 @@ gfx_mode_t gfx_mode = {};
 
 state_t graphic_states[] = {
     // Machine à états pour la config graphique
-    { OP_WRITE_EQUAL,  CMD_REG,        0x00, 1, NULL },        // Activer l'affichage graphique
-    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // width
-    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // height
-    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // refresh rate
-    //{ OP_GRAPHIC_READY,  STATUS_REG, GPU_STATUS_READY, 1, NULL }, // Ready (commenté dans le guest aussi)
-    { OP_EMUL_END,     DATA_BASE_REG,  NULL, 1, NULL },     // Affichage graphique
+    { OP_WRITE_EQUAL,  CMD_REG,        0x00, 1, NULL },         // Activer l'affichage graphique
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },         // width
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },         // height
+    { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },         // refresh rate
+    { OP_READ_INJECT,  STATUS_REG,     0x01, 1, NULL },         // Ready
+    { OP_EMUL_END,     DATA_BASE_REG,  0x00, 1, NULL },         // Affichage graphique
 };
 
 state_t serial_states[] = {
@@ -73,16 +94,41 @@ bool graphic_created = false;
 
 gfx_context_t *ctxt = NULL;
 
+static bool is_mode_supported(uint16_t width, uint16_t height, uint16_t refresh) {
+    for (int i = 0; i < NUM_SUPPORTED_MODES; i++) {
+        if (SUPPORTED_MODES[i].width == width &&
+            SUPPORTED_MODES[i].height == height &&
+            SUPPORTED_MODES[i].refresh_rate == refresh) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void handle_graphic_io(struct kvm_run *run) {
-    state_t actual_state = graphic_states[graphic_state];
-
-    // On ne traite que les sorties (OUT) vers les ports graphiques
-    if (run->io.direction != KVM_EXIT_IO_OUT)
-        return;
-
     uint16_t port = run->io.port;
     if (port != CMD_REG && port != DATA_BASE_REG && port != STATUS_REG)
         return;
+
+    state_t actual_state = graphic_states[graphic_state];
+
+    // Lecture de si le guest est READY
+    if (run->io.direction == KVM_EXIT_IO_IN) {
+        if (actual_state.op == OP_READ_INJECT && port == actual_state.port) {
+            // Injecter la valeur attendue (bit READY)
+            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+            switch (run->io.size) {
+                case 1: *(uint8_t  *)addr = (uint8_t)actual_state.value; break;
+                case 2: *(uint16_t *)addr = (uint16_t)actual_state.value; break;
+                case 4: *(uint32_t *)addr = (uint32_t)actual_state.value; break;
+                default:
+                    fprintf(stderr, "Unsupported read size in KVM_EXIT_IO\n");
+                    return;
+            }
+            graphic_state++;  // Passer à l'état suivant
+        }
+        return;
+    }
 
     // Récupérer la valeur écrite par le guest
     uint8_t *addr = (uint8_t *)run + run->io.data_offset;
@@ -107,7 +153,20 @@ void handle_graphic_io(struct kvm_run *run) {
         graphic_state++; // -> état 3
     } else if (graphic_state == 3 && port == DATA_BASE_REG) {
         gfx_mode.refresh_rate = value;
-        graphic_state++; // -> état 4 (OP_EMUL_END)
+
+        if (is_mode_supported(gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate)) {
+            printf("Mode graphique validé: %dx%d@%dHz\n", 
+                    gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
+            graphic_state++;  // -> état 5
+        } else {
+            fprintf(stderr, "Mode graphique non supporté: %dx%d@%dHz, fallback 640x480@60\n",
+                    gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
+            // Forcer un mode par défaut
+            gfx_mode.width = 640;
+            gfx_mode.height = 480;
+            gfx_mode.refresh_rate = 60;
+            graphic_state++;  // -> état 5
+        }
     }
 }
 
@@ -155,21 +214,21 @@ void *vCPU_thread(void *arg) {
                 break;
         }
     }
+    return NULL;
 }
 
-uint8_t* allocate_framebuffer(int vmfd) {
-
-    uint8_t* framebuffer = mmap(NULL, FRAMEBUFFER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+uint8_t* allocate_framebuffer(int vmfd, size_t size) {
+    uint8_t* framebuffer = mmap(NULL, size, PROT_READ | PROT_WRITE, 
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if(framebuffer == MAP_FAILED) {
         perror("Failed to allocate framebuffer");
         exit(1);
     }
 
-    // Mapper la mémoire dans KVM pour le guest, adresse choisie fixe (ex: 0xE0000000)
     struct kvm_userspace_memory_region fb_memreg = {
         .slot = 1,
-        .guest_phys_addr = 0xE0000000, // Adresse du framebuffer exposée au guest
-        .memory_size = FRAMEBUFFER_SIZE,
+        .guest_phys_addr = FRAMEBUFFER_PHYS_ADDR,
+        .memory_size = size,
         .userspace_addr = (uint64_t)framebuffer,
         .flags = 0,
     };
@@ -181,6 +240,7 @@ uint8_t* allocate_framebuffer(int vmfd) {
     
     return framebuffer;
 }
+
 
 void update_display_data(uint8_t *fb, gfx_context_t *ctxt) {
     for (int y = 0; y < gfx_mode.height; y++) {
@@ -289,13 +349,9 @@ int main(int argc, char **argv) {
 
     read(fd, mem, ram_size);
     close(fd);
-
-    // Graphic setup
-    gfx_mode.width = 640;
-    gfx_mode.height = 480;
-    gfx_mode.refresh_rate = 60;
-
-    uint8_t* framebuffer = allocate_framebuffer(vmfd);
+    // Allouer le framebuffer à la taille max supportée
+    size_t max_fb_size = compute_framebuffer_size(1920, 1080);
+    uint8_t* framebuffer = allocate_framebuffer(vmfd, max_fb_size);
 
     // Thread for vCPU
     pthread_t vCPU_th;
@@ -305,21 +361,24 @@ int main(int argc, char **argv) {
 
     bool done = false;
     while (!done) {
+        if (gfx_keypressed() == SDLK_ESCAPE) {
+            printf("ESC key pressed: Leaving VM...\n");
+            done = true;
+        }
+
         state_t actual_state = graphic_states[graphic_state];
-        //printf("[DEBUG] dans main, graphic_state: %d, op: %d\n", graphic_state, actual_state.op);
 
-        // Affichage graphique;
         if(actual_state.op == OP_EMUL_END){ 
-            
             if(!graphic_created){
-                printf("Démarrage de l'affichage\n");
-                ctxt = gfx_create("test", gfx_mode.width, gfx_mode.height);
-                graphic_created = true;
-            }else{
-                // Lecture du framebuffer
-                update_display_data(framebuffer, ctxt); 
-
-                // Refresh rate
+                // Vérifier que le mode a bien été validé
+                if (gfx_mode.width > 0 && gfx_mode.height > 0) {
+                    printf("Démarrage de l'affichage %dx%d@%dHz\n",
+                           gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
+                    ctxt = gfx_create("VM Display", gfx_mode.width, gfx_mode.height);
+                    graphic_created = true;
+                }
+            } else {
+                update_display_data(framebuffer, ctxt);
                 unsigned int delay_us = 1000000 / gfx_mode.refresh_rate;
                 usleep(delay_us);
             }
@@ -327,7 +386,9 @@ int main(int argc, char **argv) {
     }
 
     pthread_join(vCPU_th, NULL);
-
+    
+    if (ctxt) gfx_destroy(ctxt);
+    munmap(framebuffer, max_fb_size);
     close(kvmfd);
     return 0;
 }

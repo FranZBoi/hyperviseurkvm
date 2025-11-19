@@ -44,7 +44,18 @@ void draw_diagonal_gradient(uint32_t width, uint32_t height) {
     }
 }
 
+/* FORMATS SUPPORTÉS:
 
+640, 400, 60
+640, 480, 60
+800, 600, 60
+800, 600, 75
+1024, 768, 60
+1024, 768, 75
+1280, 800, 60
+1600, 1200, 60
+1920, 1080, 60
+*/
 
 void guest_main() {
     idt_init();  // Initialize interrupt subsystem
@@ -53,8 +64,9 @@ void guest_main() {
     init_serial();
     print("facile ce sport\n");
 
-    gpu_init_mode(640, 480, 60);
-    print("apres gpu_init\n");
-    draw_diagonal_gradient(640, 480);
+    gpu_init_mode(1280, 800, 60);
+    draw_diagonal_gradient(1280, 800);
+
+    uint32_t color = gpu_getpixel(10, 20);
     halt();
 }
