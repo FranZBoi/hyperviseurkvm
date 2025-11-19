@@ -26,7 +26,7 @@
 
 // FRAMEBUFFER
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
-#define FRAMEBUFFER_SIZE (1920 * 1080 * 3)
+#define FRAMEBUFFER_SIZE (640 * 480 * 4)
 
 typedef struct {
     uint32_t width;
@@ -40,7 +40,6 @@ typedef struct {
 } thread_input_t;
 
 gfx_mode_t gfx_mode = {};
-volatile int graphic_state = 0;
 
 state_t graphic_states[] = {
     // Machine à états pour la config graphique
@@ -48,7 +47,7 @@ state_t graphic_states[] = {
     { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // width
     { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // height
     { OP_WRITE_EQUAL,  DATA_BASE_REG,  0x00, 2, NULL },        // refresh rate
-    { OP_GRAPHIC_READY,  STATUS_REG, GPU_STATUS_READY, 1, NULL }, // Ready
+    //{ OP_GRAPHIC_READY,  STATUS_REG, GPU_STATUS_READY, 1, NULL }, // Ready (commenté dans le guest aussi)
     { OP_EMUL_END,     DATA_BASE_REG,  NULL, 1, NULL },     // Affichage graphique
 };
 
@@ -73,7 +72,46 @@ bool COM1_config_done = 0;
 bool graphic_created = false;
 
 gfx_context_t *ctxt = NULL;
-    
+
+void handle_graphic_io(struct kvm_run *run) {
+    state_t actual_state = graphic_states[graphic_state];
+
+    // On ne traite que les sorties (OUT) vers les ports graphiques
+    if (run->io.direction != KVM_EXIT_IO_OUT)
+        return;
+
+    uint16_t port = run->io.port;
+    if (port != CMD_REG && port != DATA_BASE_REG && port != STATUS_REG)
+        return;
+
+    // Récupérer la valeur écrite par le guest
+    uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+    uint32_t value;
+    switch (run->io.size) {
+        case 1: value = *(uint8_t  *)addr; break;
+        case 2: value = *(uint16_t *)addr; break;
+        case 4: value = *(uint32_t *)addr; break;
+        default:
+            fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
+            return;
+    }
+
+    if (graphic_state == 0 && port == CMD_REG && value == 1) {
+        printf("Affichage lancé\n");
+        graphic_state++; // -> état 1
+    } else if (graphic_state == 1 && port == DATA_BASE_REG) {
+        gfx_mode.width = value;
+        graphic_state++; // -> état 2
+    } else if (graphic_state == 2 && port == DATA_BASE_REG) {
+        gfx_mode.height = value;
+        graphic_state++; // -> état 3
+    } else if (graphic_state == 3 && port == DATA_BASE_REG) {
+        gfx_mode.refresh_rate = value;
+        graphic_state++; // -> état 4 (OP_EMUL_END)
+    }
+}
+
+
 void *vCPU_thread(void *arg) {
     thread_input_t *args = (thread_input_t *)arg;
     struct kvm_run *run = args->run;
@@ -93,33 +131,10 @@ void *vCPU_thread(void *arg) {
                     // Serial port 
                     serial_io_handler(run, serial_states, &serial_state, &COM1_config_done);
                 }
-                
                 if(run->io.port == DATA_BASE_REG || run->io.port == STATUS_REG || run->io.port == CMD_REG){
                     // Affichage graphique
-
-                    // Vérifier si c'est pour initialiser l'affichage
-                    if(actual_state.op == OP_WRITE_EQUAL && run->io.port == CMD_REG){
-                        uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-                        uint32_t value;
-
-                        switch (run->io.size) {
-                            case 1: value = *(uint8_t *)addr; break;
-                            case 2: value = *(uint16_t *)addr; break;
-                            case 4: value = *(uint32_t *)addr; break;
-                            default:
-                                fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
-                                value = 0;
-                                break;
-                        }
-
-                        if(value == 1){
-                            // Lancer l'affichage
-                            printf("Affichage lancé\n");
-                            graphic_state++;
-                        }
-                    }
+                    handle_graphic_io(run);
                 }
-                
                 break;
 
             case KVM_EXIT_MMIO:
@@ -168,20 +183,18 @@ uint8_t* allocate_framebuffer(int vmfd) {
 }
 
 void update_display_data(uint8_t *fb, gfx_context_t *ctxt) {
-    
+    uint32_t *buf32 = (uint32_t *)fb;
+
     for (int y = 0; y < gfx_mode.height; y++) {
         for (int x = 0; x < gfx_mode.width; x++) {
-            int index = (y * gfx_mode.width + x) * 3;
-            uint8_t r = fb[index];
-            uint8_t g = fb[index + 1];
-            uint8_t b = fb[index + 2];
-            
+            uint32_t px = buf32[y * gfx_mode.width + x];
+
             pixel_t color;
-            color.r = r;
-            color.g = g;
-            color.b = b;
-            color.a = 0xFF; 
-            
+            color.r = (px >> 16) & 0xFF;
+            color.g = (px >> 8)  & 0xFF;
+            color.b = (px) & 0xFF;
+            color.a = 0xFF;
+
             gfx_background_putpixel(ctxt, x, y, color);
         }
     }
@@ -283,8 +296,8 @@ int main(int argc, char **argv) {
     close(fd);
 
     // Graphic setup
-    gfx_mode.height = 640;
-    gfx_mode.width = 480;
+    gfx_mode.width = 640;
+    gfx_mode.height = 480;
     gfx_mode.refresh_rate = 60;
 
     uint8_t* framebuffer = allocate_framebuffer(vmfd);
@@ -298,6 +311,8 @@ int main(int argc, char **argv) {
     bool done = false;
     while (!done) {
         state_t actual_state = graphic_states[graphic_state];
+        //printf("[DEBUG] dans main, graphic_state: %d, op: %d\n", graphic_state, actual_state.op);
+
         // Affichage graphique;
         if(actual_state.op == OP_EMUL_END){ 
             

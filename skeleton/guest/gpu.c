@@ -5,7 +5,7 @@
 gpu_mode_t gpu_mode = {640, 480, 60};
 
 // Initialisation du mode graphique avec stockage dans la struct
-void gpu_init_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) {
+void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz) {
     // Mise à jour config locale
     gpu_mode.width = width;
     gpu_mode.height = height;
@@ -15,12 +15,12 @@ void gpu_init_mode(uint32_t width, uint32_t height, uint32_t refresh_hz) {
     outb(GPU_CMD_REG, GPU_CMD_GRAPHIC_INIT);
 
     // 2. Envoyer les paramètres
-    outd(GPU_DATA_REG, width);
-    outd(GPU_DATA_REG, height);
-    outd(GPU_DATA_REG, refresh_hz);
+    outw(GPU_DATA_REG, width);
+    outw(GPU_DATA_REG, height);
+    outw(GPU_DATA_REG, refresh_hz);
 
-    // 3. Attendre le GPU
-    while (!(inb(GPU_STATUS_REG) & GPU_STATUS_READY)) { }
+    // 3. Attendre le GPU (dans ce cas fonctionne sans, à voir si ça pose problème plus tard)
+    //while (!(inb(GPU_STATUS_REG) & GPU_STATUS_READY)) { }
 }
 
 void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb) {
