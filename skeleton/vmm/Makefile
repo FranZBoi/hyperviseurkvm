@@ -8,7 +8,7 @@ CFLAGS = -Wall -Wextra -O2
 TARGET = hypervisor
 
 # Fichiers sources et objets
-SRC = hypervisor.c serial_handler.c gfx.c
+SRC = hypervisor.c serial_handler.c gfx.c graphic_handler.c
 OBJ = $(SRC:.c=.o)
 
 # Règle par défaut

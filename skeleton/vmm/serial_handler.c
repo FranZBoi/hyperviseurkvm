@@ -13,8 +13,8 @@
 #include "serial_handler.h"
 #include "state_machine.h"
 
-void serial_io_handler(const struct kvm_run *run, state_t* states,int *state, bool* COM1_config_done) {
-    state_t actual_state = states[*state];
+void serial_io_handler(const struct kvm_run *run,int *state, bool* COM1_config_done) {
+    state_t actual_state = serial_states[*state];
 
     if (COM1_config_done) {
         if (run->exit_reason == KVM_EXIT_IO) {

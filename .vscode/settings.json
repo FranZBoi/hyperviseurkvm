@@ -3,6 +3,12 @@
         "mman.h": "c",
         "pmio.h": "c",
         "state_machine.h": "c",
-        "serial_handler.h": "c"
-    }
+        "serial_handler.h": "c",
+        "stdint.h": "c",
+        "kvm.h": "c",
+        "fcntl.h": "c",
+        "cstdlib": "c",
+        "unistd.h": "c"
+    },
+    "C_Cpp.errorSquiggles": "enabled"
 }
