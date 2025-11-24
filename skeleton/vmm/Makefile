@@ -1,4 +1,4 @@
-# Nom du compilateur
+# Compilateur
 CC = gcc
 
 # Options de compilation
@@ -8,7 +8,7 @@ CFLAGS = -Wall -Wextra -O2
 TARGET = hypervisor
 
 # Fichiers sources et objets
-SRC = hypervisor.c
+SRC = hypervisor.c serial_handler.c gfx.c
 OBJ = $(SRC:.c=.o)
 
 # Règle par défaut
@@ -16,15 +16,15 @@ all: $(TARGET)
 
 # Construction de l'exécutable
 $(TARGET): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $^ -lSDL2 -lSDL2_image
 
 # Compilation des .c en .o
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@ 
 
-# Nettoyage des fichiers générés
+# Nettoyage
 clean:
 	rm -f $(OBJ) $(TARGET)
 
+# Pour éviter les conflits avec des fichiers du même nom
 .PHONY: all clean
-

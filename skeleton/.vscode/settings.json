@@ -1,0 +1,12 @@
+{
+    "files.associations": {
+        "serial_handler.h": "c",
+        "state_machine.h": "c",
+        "gfx.h": "c",
+        "mman.h": "c",
+        "com1.h": "c",
+        "pmio.h": "c",
+        "x86.h": "c",
+        "idt.h": "c"
+    }
+}
