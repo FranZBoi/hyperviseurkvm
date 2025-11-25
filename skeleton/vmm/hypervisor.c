@@ -41,19 +41,56 @@ gfx_context_t *ctxt = NULL;
 // Port série
 int serial_state = 0;
 bool COM1_config_done = 0;
+// Disque
+int disk_fd = NULL;
 
 // MACHINE A ETATS POUR LA LECTURE DU DISQUE IDE
 state_t ide_states[] = {
-    { OP_WRITE_EQUAL, GRAPHIC_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
-    { OP_WRITE_EQUAL, GRAPHIC_DATA_BASE_REG, 0, 1, NULL }, // Sélection du secteur
-    { OP_READ_INJECT, GRAPHIC_DATA_BASE_REG, 0, 1, NULL }, // Lecture des données
+    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
+    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Commande de lecture
+    { OP_WRITE_EQUAL, DISK_DATA_BASE_REG + 2, 0x1, 2, NULL }, // Sector count = 1
+    { OP_WRITE_EQUAL, DISK_DATA_BASE_REG+3, NULL, 2, NULL }, // LBA bits 0-7 (secteur faible)
+    { OP_READ_INJECT, DISK_DATA_BASE_REG+4, NULL, 2, NULL }, // LBA bits 8-15
+    { OP_READ_INJECT, DISK_DATA_BASE_REG+5, NULL, 2, NULL }, // LBA bits 16-23
+    { OP_READ_INJECT, DISK_DATA_BASE_REG+6, NULL, 2, NULL }, // LBA bits 24-27 + flag LBA
+    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x20, 2, NULL }, // Command: read sectors with retry
+    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Wait again for drive to be ready
+    { OP_READ_INJECT, DISK_DATA_BASE_REG, NULL, 2, NULL }, // Sending disk data
     { OP_EMUL_END, 0, 0, 0, NULL }
 };
 // Buffer pour stocket la lecture d'un secteur du disque
 static uint8_t sector_buffer[512];
 
-void disk_io_handler(struct kvm_run *run){
+void disk_io_handler(struct kvm_run *run, size_t disk_size){
 
+    uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+    uint32_t value;
+    switch (run->io.size) {
+        case 1: value = *(uint8_t  *)addr; break;
+        case 2: value = *(uint16_t *)addr; break;
+        case 4: value = *(uint32_t *)addr; break;
+        default:
+            fprintf(stderr, "Unsupported IO size for IDE\n");
+            return;
+    }
+
+    if (run->io.direction == KVM_EXIT_IO_IN) {
+        // Lecture
+        if (run->io.port == DISK_STATUS_REG) {
+            *(uint8_t *)addr = 0x40;
+        }
+    } else {
+        // Écriture
+        if (run->io.port == DISK_CMD_REG && value == 0x20) {
+        } else if (run->io.port == DISK_DATA_BASE_REG) {
+
+            int ide_sector = value;
+            
+            if (ide_sector < (disk_size / 512)) {
+                read_sector(disk_size, ide_sector);
+            }
+        }
+    }
 }
 
 void *vCPU_thread(void *arg) {
@@ -80,7 +117,7 @@ void *vCPU_thread(void *arg) {
                 }
                 if(run->io.port == DISK_DATA_BASE_REG || run->io.port == DISK_STATUS_REG || run->io.port == DISK_CMD_REG){
                     // Affichage graphique
-                    disk_io_handler(run);
+                    disk_io_handler(run, disk_fd);
                 }
                 break;
 
@@ -108,7 +145,7 @@ void *vCPU_thread(void *arg) {
 
 
 // LECTURE DU DISQUE IDE
-void read_sector(int disk_fd, size_t disk_size, int sector) {
+void read_sector(size_t disk_size, int sector) {
     off_t offset = sector * 512;
     if (offset + 512 > disk_size) {
         fprintf(stderr, "Sector %u out of bounds\n", sector);
@@ -225,7 +262,7 @@ int main(int argc, char **argv) {
         err(1, "pthread_create");
 
     // Chargement du disque IDE
-    int disk_fd = open(disk_path, O_RDWR);
+    disk_fd = open(disk_path, O_RDWR);
     if (disk_fd < 0) {
         err(1, "Failed to open disk image: %s", disk_path);
     }
