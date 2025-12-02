@@ -43,7 +43,8 @@ int serial_state = 0;
 bool COM1_config_done = 0;
 // Disque
 volatile int disk_state = 0;
-int disk_fd = NULL;
+int disk_fd = -1;
+size_t disk_size = 0;
 int sector_count = 1;
 uint32_t lba_bits = 0;
 static uint16_t *sector_data; 
@@ -67,26 +68,11 @@ state_t ide_states[] = {
 static uint8_t sector_buffer[512];
 
 void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
-
     state_t actual_state = ide_states[*disk_state];
     
+    // DEBUG: Afficher l'état actuel et le port
+    //printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
     
-    /*
-    if(actual_state.op == OP_WRITE_EQUAL){
-        printf("OP_WRITE_EQUAL\n");
-    }
-    if(actual_state.op == OP_WRITE){
-        printf("OP_WRITE\n");
-    }
-    if(actual_state.op == OP_READ_INJECT){
-        printf("OP_INJECT\n");
-    }
-    if(actual_state.op == OP_EMUL_END){
-        printf("OP_EMUL_END\n");
-    }
-
-    printf("Etat : %d\n", (*disk_state));
-    */
     if (actual_state.op == OP_WRITE_EQUAL) {
         if (run->io.direction == KVM_EXIT_IO_OUT) {
             uint8_t *addr = (uint8_t *)run + run->io.data_offset;
@@ -97,23 +83,26 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                 case 2: value = *(uint16_t *)addr; break;
                 case 4: value = *(uint32_t *)addr; break;
                 default:
-                    fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
+                    fprintf(stderr, "Unsupported size\n");
                     value = 0;
                     break;
             }
 
-            printf("Valeur reçue: %d\n", value);
+            printf("[DISK DEBUG] OP_WRITE_EQUAL - Port 0x%x, Reçu: 0x%x, Attendu: 0x%x\n", 
+                   actual_state.port, value, actual_state.value);
 
             if(value == actual_state.value){
-                printf("Valeur égale\n");
+                printf("[DISK DEBUG] Passage à l'état %d\n", *disk_state + 1);
                 (*disk_state)++;
 
                 if(actual_state.value == 0x20){
-                    read_sector(disk_size, lba_bits);
+                    printf("[DISK DEBUG] Commande READ, LBA=0x%x\n", lba_bits);
+                    read_sector(lba_bits);
+                    // CORRECTION: Initialiser les pointeurs
+                    sector_data = (uint16_t*)sector_buffer;
+                    sector_offset = 0;
+                    printf("[DISK DEBUG] Secteur lu, 256 mots prêts\n");
                 }
-            }
-            else{
-                printf("Valeur inattendue\n");
             }
         }
     }
@@ -126,26 +115,28 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                 case 1: value = *(uint8_t *)addr; break;
                 case 2: value = *(uint16_t *)addr; break;
                 case 4: value = *(uint32_t *)addr; break;
-                default:
-                    fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
-                    value = 0;
-                    break;
+                default: value = 0; break;
             }
+
+            //printf("[DISK DEBUG] OP_WRITE - Port 0x%x, Valeur: 0x%x\n", actual_state.port, value);
 
             if(actual_state.port == DISK_DATA_BASE_REG + 2){
                 sector_count = value;
+                printf("[DISK DEBUG] Sector count = %d\n", sector_count);
             }
             else if (actual_state.port == DISK_DATA_BASE_REG + 3) {
-                lba_bits = (lba_bits & 0xFFFFFF00) | value; // bits 0-7
+                lba_bits = (lba_bits & 0xFFFFFF00) | value;
+                printf("[DISK DEBUG] LBA 0-7: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 4) {
-                lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8); // bits 8-15
+                lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8);
+                printf("[DISK DEBUG] LBA 8-15: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 5) {
-                lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16); // bits 16-23
+                lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16);
+                printf("[DISK DEBUG] LBA 16-23: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 6) {
-                lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24); // bits 24-27 
+                lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24);
+                printf("[DISK DEBUG] LBA 24-27: 0x%x, Total: 0x%x\n", value, lba_bits);
             }
-
-            printf("Etat : %d\n", (*disk_state));
 
             (*disk_state)++;
         }
@@ -154,34 +145,36 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
         if (run->io.direction == KVM_EXIT_IO_IN) {
             uint8_t *addr = (uint8_t *)run + run->io.data_offset;
 
-            switch (run->io.size) {
-                case 1: *addr = actual_state.value; break;
-                case 2: *((uint16_t *)addr) = actual_state.value; break;
-                case 4: *((uint32_t *)addr) = actual_state.value; break;
-                default:
-                    fprintf(stderr, "Unsupported size in KVM_EXIT_IO\n");
-                    break;
-            }
-
-            printf("Injection de la valeur: %d\n", actual_state.value);
-
             if(actual_state.port == DISK_DATA_BASE_REG){
+                // CORRECTION: Injecter la donnée
                 uint16_t val = sector_data[sector_offset];
+                
+                printf("[DISK DEBUG] Envoi mot %d/256: 0x%04x\n", sector_offset, val);
+                
+                *((uint16_t *)addr) = val;  // <- MANQUAIT!
+                
                 sector_offset++;
                 if(sector_offset >= 256){
+                    printf("[DISK DEBUG] Transfert terminé\n");
                     (*disk_state)++;
                 }
             }
             else{
+                switch (run->io.size) {
+                    case 1: *addr = actual_state.value; break;
+                    case 2: *((uint16_t *)addr) = actual_state.value; break;
+                    case 4: *((uint32_t *)addr) = actual_state.value; break;
+                }
+                printf("[DISK DEBUG] Injection statut: 0x%x\n", actual_state.value);
                 (*disk_state)++;
             }
         }
     } else if (actual_state.op == OP_EMUL_END) {
-        (*disk_state) = 0;
+        printf("[DISK DEBUG] Reset état\n");
+        (*disk_state) = 0; 
     }
-
-    return;
 }
+
 
 void *vCPU_thread(void *arg) {
     thread_input_t *args = (thread_input_t *)arg;
@@ -205,9 +198,8 @@ void *vCPU_thread(void *arg) {
                     // Affichage graphique
                     graphic_io_handler(run, &graphic_state, &gfx_mode);
                 }
-                if(run->io.port == DISK_DATA_BASE_REG || run->io.port == DISK_STATUS_REG || run->io.port == DISK_CMD_REG){
-                    // Affichage graphique
-                    disk_io_handler(run, disk_fd, &disk_state);
+                if(run->io.port >= DISK_DATA_BASE_REG && run->io.port <= DISK_STATUS_REG){
+                    disk_io_handler(run, disk_size, &disk_state);
                 }
                 break;
 
@@ -233,19 +225,26 @@ void *vCPU_thread(void *arg) {
 }
 
 // LECTURE DU DISQUE IDE
-void read_sector(size_t disk_size, int sector) {
+void read_sector(int sector) {
     off_t offset = sector * 512;
+    
+    printf("[READ_SECTOR] Lecture secteur %d à offset %ld\n", sector, offset);
+    
     if (offset + 512 > disk_size) {
-        fprintf(stderr, "Sector %u out of bounds\n", sector);
+        fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
         memset(sector_buffer, 0, 512);
         return;
     }
-    ssize_t read = pread(disk_fd, sector_buffer, 512, offset);
-    if (read != 512) {
-        fprintf(stderr, "Failed to read sector %u\n", sector);
+    
+    ssize_t bytes_read = pread(disk_fd, sector_buffer, 512, offset);
+    if (bytes_read != 512) {
+        fprintf(stderr, "Failed to read sector %u (read %zd bytes)\n", sector, bytes_read);
         memset(sector_buffer, 0, 512);
+    } else {
+        printf("[READ_SECTOR] Secteur %d lu avec succès\n", sector);
     }
 }
+
 
 int main(int argc, char **argv) {
     if (argc < 4) {
@@ -359,7 +358,7 @@ int main(int argc, char **argv) {
     if (fstat(disk_fd, &st) < 0) {
         err(1, "Failed to stat disk image");
     }
-    size_t disk_size = st.st_size;
+    disk_size = st.st_size;
 
     // Boucle de l'affichage graphique
     bool done = false;
