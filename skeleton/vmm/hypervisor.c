@@ -70,7 +70,7 @@ static uint8_t sector_buffer[512];
 void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
     state_t actual_state = ide_states[*disk_state];
     
-    printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
+    //printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
     
     if (actual_state.op == OP_WRITE_EQUAL) {
         if (run->io.direction == KVM_EXIT_IO_OUT) {
@@ -87,15 +87,10 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                     break;
             }
 
-            printf("[DISK DEBUG] OP_WRITE_EQUAL - Port 0x%x, Reçu: 0x%x, Attendu: 0x%x\n", 
-                   actual_state.port, value, actual_state.value);
-
             if(value == actual_state.value){
-                printf("[DISK DEBUG] Passage à l'état %d\n", *disk_state + 1);
                 (*disk_state)++;
 
                 if(actual_state.value == 0x20){
-                    printf("[DISK DEBUG] Commande READ, LBA=0x%x\n", lba_bits);
                     read_sector(lba_bits);
                     sector_data = (uint16_t*)sector_buffer;
                     sector_offset = 0;
@@ -159,7 +154,6 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
     // Vérifier si c'est la fin de la lecture. Si oui, remettre la machine a états a 0
     actual_state = ide_states[*disk_state];
     if (actual_state.op == OP_EMUL_END) {
-        printf("[DISK DEBUG] Reset état\n");
         (*disk_state) = 0;
     }
 }
@@ -217,7 +211,6 @@ void *vCPU_thread(void *arg) {
 void read_sector(int sector) {
     off_t offset = sector * 512;
     
-    printf("[READ_SECTOR] Lecture secteur %d à offset %ld\n", sector, offset);
     
     if (offset + 512 > disk_size) {
         fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
@@ -229,9 +222,7 @@ void read_sector(int sector) {
     if (bytes_read != 512) {
         fprintf(stderr, "Failed to read sector %u (read %zd bytes)\n", sector, bytes_read);
         memset(sector_buffer, 0, 512);
-    } else {
-        printf("[READ_SECTOR] Secteur %d lu avec succès\n", sector);
-    }
+    } 
 }
 
 

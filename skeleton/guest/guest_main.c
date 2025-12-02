@@ -67,13 +67,10 @@ void draw_diagonal_gradient(uint32_t width, uint32_t height) {
 
 void read_sector(int n, void *buffer) {
     // Wait for the drive to be ready (BSY=0, RDY=1)
-    print("[GUEST] lecture du secteur\n");
     while ((inb(DISK_STATUS_REG) & 0xC0) != 0x40);
     
     // Prepare disk for read at specified sector using 28-bit LBA addressing
-    print("[GUEST] nombre de secteurs\n");
     outb(DISK_DATA_BASE_REG + 2, 1);             // Sector count = 1
-    print("[GUEST] lba bits\n");
     outb(DISK_DATA_BASE_REG + 3, n & 0xFF);      // LBA bits 0-7
     outb(DISK_DATA_BASE_REG + 4, (n >> 8) & 0xFF);   // LBA bits 8-15
     outb(DISK_DATA_BASE_REG + 5, (n >> 16) & 0xFF);  // LBA bits 16-23
@@ -91,7 +88,6 @@ void read_sector(int n, void *buffer) {
         *buf = inw(DISK_DATA_BASE_REG);
         buf++;
     }
-    print("lecture du disque depuis le guest terminée\n");
 }
 
 void activate_disk(){
