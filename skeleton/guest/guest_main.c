@@ -66,11 +66,9 @@ void draw_diagonal_gradient(uint32_t width, uint32_t height) {
 #define SECTOR_SIZE 512
 
 void read_sector(int n, void *buffer) {
-    activate_disk();
     // Wait for the drive to be ready (BSY=0, RDY=1)
     print("[GUEST] lecture du secteur\n");
     while ((inb(DISK_STATUS_REG) & 0xC0) != 0x40);
-    
     
     // Prepare disk for read at specified sector using 28-bit LBA addressing
     print("[GUEST] nombre de secteurs\n");
@@ -100,39 +98,37 @@ void activate_disk(){
     outb(DISK_CMD_REG, 1); 
 }
 
+void reset_disk(){
+    outb(DISK_CMD_REG, 1);
+}
+
 void draw_image_from_disk(int width, int height) {
-    uint16_t sector_buffer[256]; // Buffer de 512 octets
+    uint16_t sector_buffer[256]; 
     uint8_t *data = (uint8_t*)sector_buffer;
     
     print("Chargement image RAW (RGB 24-bit)...\n");
     
     int current_sector = 0;
-    int buffer_index = 512; // On commence à 512 pour forcer la lecture immédiate
+    int buffer_index = 512; 
     
-    // Parcours de chaque pixel de l'image
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
-            uint8_t rgb[3]; // Stockera R, G, B
+            uint8_t rgb[3]; 
             
-            // Pour chaque composante (Rouge, Vert, Bleu)
             for (int k = 0; k < 3; k++) {
                 
-                // Si on a atteint la fin du buffer, on charge le secteur suivant
                 if (buffer_index >= 512) {
+                    activate_disk();
                     read_sector(current_sector, sector_buffer);
                     current_sector++;
                     buffer_index = 0;
                     
-                    // Petit point de chargement tous les 1000 secteurs
                     if (current_sector % 1000 == 0) print("."); 
                 }
                 
-                // Lire l'octet courant
                 rgb[k] = data[buffer_index++];
             }
             
-            // Reconstruire la couleur 32 bits (0x00RRGGBB) pour le GPU
-            // GIMP exporte en ordre R, G, B
             uint32_t color = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
             
             gpu_putpixel(x, y, color);
@@ -152,11 +148,8 @@ void guest_main() {
     
     uint16_t buffer[256];
 
-    //read_sector(1, buffer);  
-
-    //gpu_init_mode(1280, 800, 60);
-    //draw_diagonal_gradient(1280, 800);
     gpu_init_mode(1920, 1080, 60);
+    activate_disk();
     draw_image_from_disk(500, 500);
 
     uint32_t color = gpu_getpixel(10, 20);

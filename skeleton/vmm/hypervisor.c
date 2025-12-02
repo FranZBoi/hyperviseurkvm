@@ -70,8 +70,7 @@ static uint8_t sector_buffer[512];
 void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
     state_t actual_state = ide_states[*disk_state];
     
-    // DEBUG: Afficher l'état actuel et le port
-    //printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
+    printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
     
     if (actual_state.op == OP_WRITE_EQUAL) {
         if (run->io.direction == KVM_EXIT_IO_OUT) {
@@ -98,10 +97,8 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                 if(actual_state.value == 0x20){
                     printf("[DISK DEBUG] Commande READ, LBA=0x%x\n", lba_bits);
                     read_sector(lba_bits);
-                    // CORRECTION: Initialiser les pointeurs
                     sector_data = (uint16_t*)sector_buffer;
                     sector_offset = 0;
-                    printf("[DISK DEBUG] Secteur lu, 256 mots prêts\n");
                 }
             }
         }
@@ -118,24 +115,17 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                 default: value = 0; break;
             }
 
-            //printf("[DISK DEBUG] OP_WRITE - Port 0x%x, Valeur: 0x%x\n", actual_state.port, value);
-
             if(actual_state.port == DISK_DATA_BASE_REG + 2){
                 sector_count = value;
-                printf("[DISK DEBUG] Sector count = %d\n", sector_count);
             }
             else if (actual_state.port == DISK_DATA_BASE_REG + 3) {
                 lba_bits = (lba_bits & 0xFFFFFF00) | value;
-                printf("[DISK DEBUG] LBA 0-7: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 4) {
                 lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8);
-                printf("[DISK DEBUG] LBA 8-15: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 5) {
                 lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16);
-                printf("[DISK DEBUG] LBA 16-23: 0x%x, Total: 0x%x\n", value, lba_bits);
             } else if (actual_state.port == DISK_DATA_BASE_REG + 6) {
                 lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24);
-                printf("[DISK DEBUG] LBA 24-27: 0x%x, Total: 0x%x\n", value, lba_bits);
             }
 
             (*disk_state)++;
@@ -146,16 +136,12 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
             uint8_t *addr = (uint8_t *)run + run->io.data_offset;
 
             if(actual_state.port == DISK_DATA_BASE_REG){
-                // CORRECTION: Injecter la donnée
                 uint16_t val = sector_data[sector_offset];
                 
-                printf("[DISK DEBUG] Envoi mot %d/256: 0x%04x\n", sector_offset, val);
-                
-                *((uint16_t *)addr) = val;  // <- MANQUAIT!
+                *((uint16_t *)addr) = val;  
                 
                 sector_offset++;
                 if(sector_offset >= 256){
-                    printf("[DISK DEBUG] Transfert terminé\n");
                     (*disk_state)++;
                 }
             }
@@ -165,13 +151,16 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
                     case 2: *((uint16_t *)addr) = actual_state.value; break;
                     case 4: *((uint32_t *)addr) = actual_state.value; break;
                 }
-                printf("[DISK DEBUG] Injection statut: 0x%x\n", actual_state.value);
                 (*disk_state)++;
             }
         }
-    } else if (actual_state.op == OP_EMUL_END) {
+    }
+
+    // Vérifier si c'est la fin de la lecture. Si oui, remettre la machine a états a 0
+    actual_state = ide_states[*disk_state];
+    if (actual_state.op == OP_EMUL_END) {
         printf("[DISK DEBUG] Reset état\n");
-        (*disk_state) = 0; 
+        (*disk_state) = 0;
     }
 }
 
