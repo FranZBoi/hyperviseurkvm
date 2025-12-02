@@ -8,11 +8,11 @@
 #include "gfx.h"
 
 // Status register on the primary bus (read-only)
-#define GRAPHIC_STATUS_REG 0x1F7
+#define GRAPHIC_STATUS_REG 0xA
 // Command register on the primary bus (write-only)
-#define GRAPHIC_CMD_REG 0x1F7
+#define GRAPHIC_CMD_REG 0xA
 // Base data register on primary bus (write-only)
-#define GRAPHIC_DATA_BASE_REG 0x1F0
+#define GRAPHIC_DATA_BASE_REG 0xB 
 // Framebuffer register
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
 

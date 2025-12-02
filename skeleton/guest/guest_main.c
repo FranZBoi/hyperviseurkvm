@@ -68,9 +68,11 @@ void draw_diagonal_gradient(uint32_t width, uint32_t height) {
 void read_sector(int n, void *buffer) {
     // Wait for the drive to be ready (BSY=0, RDY=1)
     while ((inb(DISK_STATUS_REG) & 0xC0) != 0x40);
-
+    
+    print("passé ici fdp\n");
     // Prepare disk for read at specified sector using 28-bit LBA addressing
     outb(DISK_DATA_BASE_REG + 2, 1);             // Sector count = 1
+    print("passé ensuite fdp\n");
     outb(DISK_DATA_BASE_REG + 3, n & 0xFF);      // LBA bits 0-7
     outb(DISK_DATA_BASE_REG + 4, (n >> 8) & 0xFF);   // LBA bits 8-15
     outb(DISK_DATA_BASE_REG + 5, (n >> 16) & 0xFF);  // LBA bits 16-23
@@ -90,6 +92,9 @@ void read_sector(int n, void *buffer) {
     }
 }
 
+void activate_disk(){
+    outb(DISK_CMD_REG, 1); 
+}
 
 void guest_main() {
     idt_init();  // Initialize interrupt subsystem
@@ -98,8 +103,13 @@ void guest_main() {
     init_serial();
     print("facile ce sport\n");
 
-    gpu_init_mode(1280, 800, 60);
-    draw_diagonal_gradient(1280, 800);
+    activate_disk();
+    uint16_t buffer[256];
+
+    read_sector(1, buffer);  
+
+    //gpu_init_mode(1280, 800, 60);
+    //draw_diagonal_gradient(1280, 800);
 
     uint32_t color = gpu_getpixel(10, 20);
     halt();

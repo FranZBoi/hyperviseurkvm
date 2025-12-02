@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 typedef enum {
+    OP_WRITE,
     OP_WRITE_EQUAL,
     OP_READ_INJECT,
     OP_EMUL_END,

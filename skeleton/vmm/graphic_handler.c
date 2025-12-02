@@ -21,8 +21,6 @@ bool is_mode_supported(uint16_t width, uint16_t height, uint16_t refresh) {
 
 void graphic_io_handler(struct kvm_run *run, volatile int* graphic_state, gfx_mode_t* gfx_mode) {
     uint16_t port = run->io.port;
-    if (port != GRAPHIC_CMD_REG && port != GRAPHIC_DATA_BASE_REG && port != GRAPHIC_STATUS_REG)
-        return;
 
     state_t actual_state = graphic_states[(*graphic_state)];
 

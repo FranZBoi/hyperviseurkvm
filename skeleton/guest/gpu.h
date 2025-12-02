@@ -5,9 +5,9 @@
 #include <stdbool.h>
 
 // Définition des registres PMIO
-#define GPU_CMD_REG 0x1F7       // Commande (écriture)
-#define GPU_STATUS_REG 0x1F7    // Statut (lecture)
-#define GPU_DATA_REG 0x1F0      // Données (paramètre mode/résolution/fréquence)
+#define GPU_CMD_REG 0xA       // Commande (écriture)
+#define GPU_STATUS_REG 0xA    // Statut (lecture)
+#define GPU_DATA_REG 0xB     // Données (paramètre mode/résolution/fréquence)
 
 // Framebuffer MMIO
 #define GPU_FB_ADDR 0xE0000000
