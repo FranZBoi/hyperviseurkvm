@@ -113,7 +113,7 @@ uint8_t* allocate_framebuffer(int vmfd, size_t size) {
     return framebuffer;
 }
 
-void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode) {
+void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode, sprite_t* sprites) {
     for (uint32_t y = 0; y < gfx_mode.height; y++) {
         for (uint32_t x = 0; x < gfx_mode.width; x++) {
             int index = (y * gfx_mode.width + x) * 3;
@@ -126,5 +126,14 @@ void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode) 
         }
     }
     gfx_background_update(ctxt);
+
+    for (int i = 0; i < MAX_SPRITES; i++) {
+        if (sprites[i].active && sprites[i].visible && sprites[i].texture) {
+            gfx_sprite_render(ctxt, sprites[i].texture, 
+                            sprites[i].x, sprites[i].y, 
+                            sprites[i].width, sprites[i].height);
+        }
+    }
+
     gfx_present(ctxt);
 }

@@ -1,10 +1,390 @@
-=== ./guest/guest_main.c ===
+
+
+===== guest/com1.c =====
+
+#include "pmio.h"
+#include "com1.h"
+
+int init_serial() {
+   outb(PORT + 1, 0x00);    // Disable all interrupts
+   outb(PORT + 3, 0x80);    // Enable DLAB (set baud rate divisor)
+   outb(PORT + 0, 0x03);    // Set divisor to 3 (lo byte) 38400 baud
+   outb(PORT + 1, 0x00);    //                  (hi byte)
+   outb(PORT + 3, 0x03);    // 8 bits, no parity, one stop bit
+   outb(PORT + 2, 0xC7);    // Enable FIFO, clear them, with 14-byte threshold
+   outb(PORT + 4, 0x0B);    // IRQs enabled, RTS/DSR set
+   outb(PORT + 4, 0x1E);    // Set in loopback mode, test the serial chip
+   outb(PORT + 0, 0xAE);    // Test serial chip (send byte 0xAE and check if serial returns same byte)
+
+   // Check if serial is faulty (i.e: not same byte as sent)
+   if(inb(PORT + 0) != 0xAE) {
+      return 1;
+   }
+
+   // If serial is not faulty set it in normal operation mode
+   // (not-loopback with IRQs enabled and OUT#1 and OUT#2 bits enabled)
+   outb(PORT + 4, 0x0F);
+   return 0;
+}
+
+int serial_received() {
+   return inb(PORT + 5) & 1;
+}
+
+char read_serial() {
+   while (serial_received() == 0);
+
+   return inb(PORT);
+}
+
+int is_transmit_empty() {
+   return inb(PORT + 5) & 0x20;
+}
+
+void write_serial(char a) {
+   while (is_transmit_empty() == 0);
+
+   outb(PORT,a);
+}
+
+===== guest/com1.h =====
+
+#ifndef COM1_H
+#define COM1_H
+
+#include "pmio.h"
+
+#define PORT 0x3F8  // Adresse I/O de COM1
+
+// Initialise le port série COM1
+// Retourne 0 si succès, 1 si erreur (test en loopback échoué)
+int init_serial(void);
+
+// Vérifie si un octet a été reçu sur le port série
+int serial_received(void);
+
+// Lit un octet reçu sur le port série (bloquant)
+char read_serial(void);
+
+// Vérifie si le buffer d'émission est vide (prêt à envoyer)
+int is_transmit_empty(void);
+
+// Envoie un octet sur le port série (bloquant si buffer plein)
+void write_serial(char a);
+
+#endif /* SERIAL_H */
+
+
+===== guest/descriptors.h =====
+
+#ifndef _DESCRIPTORS_H_
+#define _DESCRIPTORS_H_
+
+// Privilege levels
+#define DPL_USER    0x3
+#define DPL_KERNEL  0x0
+
+// Selectors
+//#define LDT_SELECTOR    0x4
+
+// Descriptor types for code and data segments
+#define TYPE_DATA_RO    1   // read-only
+#define TYPE_DATA_RW    3   // read-write
+
+// Stack segments are data segments which must be read/write segments. Loading the
+// SS register with a segment selector for a nonwritable data segment generates a
+// general-protection exception (#GP). If the size of a stack segment needs to be
+// changed dynamically, the stack segment can be an expand-down data segment
+// (expansion-direction flag set). Here, dynamically changing the segment limit causes
+// stack space to be added to the bottom of the stack. If the size of a stack segment is
+// intended to remain static, the stack segment may be either an expand-up or expand-down type.
+#define TYPE_DATA_RW_EXPAND_DOWN  6  // stack segment type
+
+#define TYPE_CODE_EXECONLY     9
+#define TYPE_CODE_EXECREAD    11
+
+// Descriptor types for system segments and gates
+#define TYPE_LDT               2
+#define TYPE_TASK_GATE         5
+#define TYPE_TSS               9
+#define TYPE_CALL_GATE         12
+#define TYPE_TRAP_GATE         15
+#define TYPE_INTERRUPT_GATE    14
+
+#endif
+
+
+===== guest/entrypoint_asm.s =====
+
+CODE_SELECTOR  equ  0x08
+DATA_SELECTOR  equ  0x10
+
+extern guest_main
+
+section .entrypoint   ; custom section
+
+[BITS 16]
+cli                          ; disable hardware interrupts (since no IDT loaded yet)
+
+lgdt [gdt_descriptor]        ; load GDT (see segments defined after gdt_start below)
+
+; switch to protected mode (32-bits mode)
+mov     eax,cr0 
+or      eax,1                ; set PE (Protection Enable) bit in CR0 (Control Register 0)
+mov     cr0,eax
+
+jmp     CODE_SELECTOR:flush  ; far jump [selector:offset] to load code segment (cs) with code descriptor in GDT
+flush:
+
+[BITS 32]
+mov     ax,DATA_SELECTOR     ; update data (ds), stack (sp) and extra (es) segments with data descriptor in GDT
+mov     ds,ax
+mov     ss,ax
+mov     es,ax
+
+call    guest_main           ; call guest C code entrypoint
+
+@forever:
+cli
+hlt                          ; halt the CPU
+jmp @forever
+
+; Setup a GDT table to identity map the full 4GB address space (32 bits)
+gdt_start:                   ; the GDT table starts here
+    
+gdt_null:                    ; 1st descriptor: NULL descriptor (required)
+        dd 0
+        dd 0
+
+gdt_code:                    ; 2nd descriptor: code descriptor: base=0, limit=0xFFFFF (4GB)
+        dw 0xFFFF            ; limit (bits 0-15)
+        dw 0                 ; base (bits 0-15)
+        db 0                 ; base (bits 16-23)
+        db 10011001b         ; bit    7: P: present in memory
+                             ; bits 5-6: DPL: privilege level (ring level)
+                             ; bit    4: S: 1 for segments, 0 for system (TSS, LDT, gates)
+                             ; bit  0-3: Type: 1001b (9) for code exec only
+        db 11001111b         ; bits 4-7: flags:
+                             ; bit    7: G: granularity (0=1 byte, 1=4KB)
+                             ; bit    6: D: 1 for 32-bit code and data segments; 0 for system (TSS, LDT, gate)
+                             ; bit    5: must be 0
+                             ; bit    4: available for use
+                             ; bits 0-3: limit (bits 16-19)
+        db 0                 ; base (bits 24-31)
+    
+gdt_data:                    ; 3rd descriptor: data descriptor: base=0, limit=0xFFFFF (4GB)
+        dw 0xFFFF            ; limit (bits 0-15)
+        dw 0                 ; base (bits 0-15)
+        db 0                 ; base (bits 16-23)
+        db 10010011b         ; bit    7: P: present in memory
+                             ; bits 5-6: DPL: privilege level (ring level)
+                             ; bit    4: S: 1 for segments, 0 for system (TSS, LDT, gates)
+                             ; bit  0-3: Type: 0011b (3) data read/write
+        db 11001111b         ; bits 4-7: flags:
+                             ; bit    7: G: granularity (0=1 byte, 1=4KB)
+                             ; bit    6: D: 1 for 32-bit code and data segments; 0 for system (TSS, LDT, gate)
+                             ; bit    5: must be 0
+                             ; bit    4: available for use
+                             ; bits 0-3: limit (bits 16-19)
+        db 0                 ; base (bits 24-31)
+
+gdt_end:
+
+gdt_descriptor:                  ; descriptor pointing to the GDT (required by the lgdt instruction)
+    dw gdt_end - gdt_start - 1   ; GDT size minus 1
+    dd gdt_start                 ; address of the GDT table
+
+
+===== guest/gpu.c =====
+
+#include "gpu.h"
+#include "pmio.h"
+
+// Variables globales (structure de config)
+gpu_mode_t gpu_mode = {640, 480, 60}; // Par défaut
+
+// Initialisation du mode graphique avec stockage dans la struct
+void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz) {
+    // Mise à jour config locale
+    gpu_mode.width = width;
+    gpu_mode.height = height;
+    gpu_mode.refresh_hz = refresh_hz;
+
+    // 1. Commander l'init
+    outb(GPU_CMD_REG, GPU_CMD_GRAPHIC_INIT);
+
+    // 2. Envoyer les paramètres
+    outw(GPU_DATA_REG, width);
+    outw(GPU_DATA_REG, height);
+    outw(GPU_DATA_REG, refresh_hz);
+
+    // 3. Attendre le GPU
+    while (!(inb(GPU_STATUS_REG) & GPU_STATUS_READY)) { }
+}
+
+void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb) {
+    volatile uint8_t *fb = (volatile uint8_t *)GPU_FB_ADDR;
+    uint32_t offset = (y * gpu_mode.width + x) * 3;
+    fb[offset + 0] = (rgb >> 16) & 0xFF;  // R
+    fb[offset + 1] = (rgb >> 8)  & 0xFF;  // G
+    fb[offset + 2] = (rgb) & 0xFF;        // B
+}
+
+uint32_t gpu_getpixel(uint32_t x, uint32_t y) {
+    volatile uint8_t *fb = (volatile uint8_t *)GPU_FB_ADDR;
+    uint32_t offset = (y * gpu_mode.width + x) * 3;
+    uint8_t r = fb[offset + 0];
+    uint8_t g = fb[offset + 1];
+    uint8_t b = fb[offset + 2];
+    return (r << 16) | (g << 8) | b;
+}
+
+
+===== guest/gpu.h =====
+
+#ifndef _GPU_H_
+#define _GPU_H_
+
+#include <stdint.h>
+#include <stdbool.h>
+
+// Définition des registres PMIO
+#define GPU_CMD_REG 0xA       // Commande (écriture)
+#define GPU_STATUS_REG 0xA    // Statut (lecture)
+#define GPU_DATA_REG 0xB     // Données (paramètre mode/résolution/fréquence)
+
+// Framebuffer MMIO
+#define GPU_FB_ADDR 0xE0000000
+#define GPU_FB_SIZE (WIDTH * HEIGHT * 3) // 16 bits par pixel
+
+// Codes commande pour GPU_CMD_REG
+#define GPU_CMD_GRAPHIC_INIT 1          // Initialiser mode graphique
+
+// Bits du statut GPU_STATUS_REG (lecture)
+#define GPU_STATUS_READY 0x01           // GPU prêt (ready)
+
+// Structure de configuration graphique
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_hz;
+} gpu_mode_t;
+
+// Prototype des fonctions driver
+void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz);
+void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb);
+uint32_t gpu_getpixel(uint32_t x, uint32_t y);
+
+#endif
+
+
+===== guest/guest.ld =====
+
+OUTPUT_FORMAT("binary")
+
+SECTIONS {
+    . = 0;         /* first section located at address 0 */
+
+    .entrypoint ALIGN(4):   /* entry point: must be located at 0 */
+    {
+        *(.entrypoint)
+    }
+
+    .text ALIGN(4) :        /* code */
+    {
+        *(.text*)
+    }
+
+    .rodata ALIGN(4) :      /* read-only data */
+    {
+        *(.rodata*)
+    }
+
+    .data ALIGN(4) :        /* initialized data */
+    {
+        *(.data*)
+    }
+
+    .bss ALIGN(4) :         /* unitialized data */
+    {
+        *(COMMON)
+        *(.bss*)
+    }
+}
+
+
+===== guest/guest_main.c =====
+
 #include <stdint.h>
 #include "idt.h"
 #include "x86.h"
 #include "pmio.h"
 #include "com1.h"
 #include "gpu.h"
+
+// Port PMIO pour déclencher l'hypercall (DOIT correspondre à votre VMM)
+#define HYPERCALL_PORT 0x500
+
+// Numéros des fonctions (Hypercall IDs)
+#define HC_PRINT_ID        1
+#define HC_READ_SECTOR_ID  2
+#define HC_TIMER_ID        3
+#define HC_SPRITE_DEF_ID   4
+#define HC_SPRITE_VIS_ID   5
+#define HC_SPRITE_POS_ID   6
+
+// Buffer partagé : on le déclare aligné pour faciliter le mapping côté VMM
+// (Le VMM devra connaître l'adresse physique de ce buffer)
+static uint8_t hc_buffer[4096] __attribute__((aligned(4096)));
+static uint8_t disk_buffer[512] __attribute__((aligned(512)));  
+
+// Structures des paramètres (PACKED pour compatibilité binaire)
+typedef struct {
+    uint32_t sector;
+    uint64_t buffer_ptr; // Pointeur vers le buffer de destination (Guest Physical Address)
+} __attribute__((packed)) hc_disk_t;
+
+typedef struct {
+    uint32_t usec;
+} __attribute__((packed)) hc_timer_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t width;
+    uint32_t height;
+    uint64_t data_ptr; // Pointeur vers les pixels
+} __attribute__((packed)) hc_sprite_def_t;
+
+typedef struct {
+    uint8_t id;
+    uint8_t visible;
+} __attribute__((packed)) hc_sprite_vis_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t x;
+    uint32_t y;
+} __attribute__((packed)) hc_sprite_pos_t;
+
+// Fonction générique pour déclencher l'hypercall
+void hypercall(uint16_t id, void* params, uint32_t size) {
+    // 1. Copie des paramètres dans le buffer partagé
+    if (params && size > 0) {
+        uint8_t* p = (uint8_t*)params;
+        for(uint32_t i=0; i<size; i++) {
+            hc_buffer[i] = p[i];
+        }
+    }
+    
+    // 2. Déclenchement via PMIO (écriture du numéro de fonction)
+    // Le VMM intercepte cette écriture, lit hc_buffer, et exécute l'action
+    outw(HYPERCALL_PORT, id);
+}
+
+typedef struct {
+    uint8_t val;
+    uint64_t ptr;  // a pointer
+} __attribute__((packed)) params_t;
 
 void print(char* string){
     for (const char *p = string; *p != '\0'; p++){
@@ -70,7 +450,6 @@ void read_sector(int n, void *buffer) {
     // Wait for the drive to be ready (BSY=0, RDY=1)
     while ((inb(DISK_STATUS_REG) & 0xC0) != 0x40);
     
-    print("passé ça\n");
     // Prepare disk for read at specified sector using 28-bit LBA addressing
     outb(DISK_DATA_BASE_REG + 2, 1);             // Sector count = 1
     outb(DISK_DATA_BASE_REG + 3, n & 0xFF);      // LBA bits 0-7
@@ -89,7 +468,6 @@ void read_sector(int n, void *buffer) {
     for (int i = 0; i < SECTOR_SIZE / 2; i++) {
         *buf = inw(DISK_DATA_BASE_REG);
         buf++;
-        print("lecture du disque depuis le guest\n");
     }
 }
 
@@ -97,25 +475,315 @@ void activate_disk(){
     outb(DISK_CMD_REG, 1); 
 }
 
-void guest_main() {
+void reset_disk(){
+    outb(DISK_CMD_REG, 1);
+}
+
+void draw_image_from_disk(int width, int height) {
+    uint16_t sector_buffer[256]; 
+    uint8_t *data = (uint8_t*)sector_buffer;
+    
+    print("Chargement image RAW (RGB 24-bit)...\n");
+    
+    int current_sector = 0;
+    int buffer_index = 512; 
+    
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            uint8_t rgb[3]; 
+            
+            for (int k = 0; k < 3; k++) {
+                
+                if (buffer_index >= 512) {
+                    activate_disk();
+                    read_sector(current_sector, sector_buffer);
+                    current_sector++;
+                    buffer_index = 0;
+                    
+                    if (current_sector % 1000 == 0) print("."); 
+                }
+                
+                rgb[k] = data[buffer_index++];
+            }
+            
+            uint32_t color = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+            
+            gpu_putpixel(x, y, color);
+        }
+    }
+    print("\nImage chargee avec succes !\n");
+}
+
+// PARAVIRTUALISATION
+void read_sector_paravirt(uint32_t sector, void* buffer) {
+    hc_disk_t params;
+    params.sector = sector;
+    // Cast direct vers uint32_t (on est en 32-bit dans le guest)
+    params.buffer_ptr = (uint32_t)buffer;
+    
+    hypercall(HC_READ_SECTOR_ID, &params, sizeof(params));
+    
+    // Si buffer != disk_buffer, copier les données
+    if (buffer != disk_buffer) {
+        for (int i = 0; i < 512; i++) {
+            ((uint8_t*)buffer)[i] = disk_buffer[i];
+        }
+    }
+}
+
+// Version optimisée de draw_image_from_disk
+void draw_image_paravirt(int width, int height) {
+    static uint8_t sector_buffer[512] __attribute__((aligned(512)));
+    uint8_t *data = sector_buffer;
+    
+    print("Chargement image (Hypercall)...\n");
+    
+    int current_sector = 0;
+    int buffer_index = 512;
+    
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            if (buffer_index >= 512) {
+                // DÉBOGAGE : afficher l'adresse du buffer
+                uint32_t buf_addr = (uint32_t)sector_buffer;
+                
+                read_sector_paravirt(current_sector, sector_buffer);
+                current_sector++;
+                buffer_index = 0;
+            }
+            
+            uint8_t b = data[buffer_index++];
+            uint8_t g = data[buffer_index++];
+            uint8_t r = data[buffer_index++];
+            uint32_t color = (r << 16) | (g << 8) | b;
+            gpu_putpixel(x, y, color);
+        }
+    }
+}
+
+
+void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels) {
+    hc_sprite_def_t params = {
+        .id = id,
+        .width = w,
+        .height = h,
+        .data_ptr = (uint64_t)pixels
+    };
+    hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
+}
+
+void move_sprite(uint8_t id, uint32_t x, uint32_t y) {
+    hc_sprite_pos_t params = { .id = id, .x = x, .y = y };
+    hypercall(HC_SPRITE_POS_ID, &params, sizeof(params));
+}
+
+void show_sprite(uint8_t id, uint8_t visible) {
+    hc_sprite_vis_t params = { .id = id, .visible = visible };
+    hypercall(HC_SPRITE_VIS_ID, &params, sizeof(params));
+}
+
+void guest_main_old() {
     idt_init();  // Initialize interrupt subsystem
     sti();       // Enable hardware interrupts
 
     init_serial();
     print("facile ce sport\n");
 
-    activate_disk();
+    
     uint16_t buffer[256];
 
-    read_sector(1, buffer);  
-
-    //gpu_init_mode(1280, 800, 60);
-    //draw_diagonal_gradient(1280, 800);
+    gpu_init_mode(1920, 1080, 60);
+    activate_disk();
+    draw_image_from_disk(500, 500);
 
     uint32_t color = gpu_getpixel(10, 20);
     halt();
 }
-=== ./guest/Makefile ===
+
+void guest_main() {
+    idt_init();
+    sti();
+    init_serial();
+    print("Demarrage Guest Paravirtualise\n");
+
+    // Initialisation GPU (inchangé pour l'instant sauf si vous paravirtualisez aussi le GPU)
+    gpu_init_mode(1920, 1080, 60);
+
+    // --- TEST DISQUE PARAVIRTUALISÉ ---
+    // Plus besoin de activate_disk() ou de polling BSY
+    draw_image_paravirt(500, 500);
+
+    /*
+    // --- TEST SPRITES (Exemple) ---
+    // Création d'un sprite carré rouge de 32x32
+    static uint32_t sprite_data[32*32];
+    for(int i=0; i<32*32; i++) sprite_data[i] = 0xFF0000;
+    
+    setup_sprite(0, 32, 32, sprite_data);
+    move_sprite(0, 100, 100);
+    show_sprite(0, 1); // Rendre visible
+    */
+
+    halt();
+}
+
+===== guest/idt_asm.s =====
+
+global idt_load
+
+section .text   ; code section
+
+; Load the IDT
+idt_load:
+    mov     eax,[esp+4]  ; Get the pointer to the IDT, passed as a parameter. 
+    lidt    [eax]        ; Load the IDT pointer.
+    ret
+
+; Low-level hardware interrupts handler for irq0
+global _irq0
+_irq0:
+    push    0  ; put irq number on the stack
+    jmp     irq_handler_wrapper
+
+extern irq_handler
+
+irq_handler_wrapper:
+    ; Save all registers
+    push    eax
+    push    ebx
+    push    ecx
+    push    edx
+    push    esi
+    push    edi
+    push    ebp
+    push    ds
+    push    es
+    push    fs
+    push    gs
+
+    ; Load kernel data descriptor into all segments
+    mov     ax,0x10   ; 0x10 = kernel data segment selector (3rd selector)
+    mov     ds,ax
+    mov     es,ax
+    mov     fs,ax
+    mov     gs,ax
+
+    ; What's on the stack at this point, in order (4 bytes each):
+    ; gs, fs, es, ds, ebp, edi, esi, edx, ecx, ebx, eax, irq_number, eip, cs, eflags, esp, ss
+    ; Pass irq_number as argument to the C function
+    mov     eax,esp
+    add     eax,44  ; to point to irq_number that was pushed in _irqX
+    push    dword[eax]
+    call    irq_handler
+    pop     eax  ; only here to balance the "push eax" done before the call
+
+    ; Restore all registers
+    pop     gs
+    pop     fs
+    pop     es
+    pop     ds
+    pop     ebp
+    pop     edi
+    pop     esi
+    pop     edx
+    pop     ecx
+    pop     ebx
+    pop     eax
+    
+	; Fix-up the stack pointer due to the push done before the jump to irq_handler_wrapper
+    add     esp,4
+    iret
+
+
+===== guest/idt.c =====
+
+#include "idt.h"
+#include "utils.h"
+#include "descriptors.h"
+#include "x86.h"
+
+#define GDT_KERNEL_CODE_SELECTOR 0x08
+
+// Structure of an IDT descriptor. There are 3 types of descriptors:
+// task-gates, interrupt-gates, trap-gates.
+// See 5.11 of Intel 64 & IA32 architectures software developer's manual for more details.
+// For task gates, offset must be 0.
+typedef struct idt_entry_st {
+    uint16_t offset15_0;   // only used by trap and interrupt gates
+    uint16_t selector;     // segment selector for trap and interrupt gates; TSS segment
+                           // selector for task gates
+    uint16_t reserved : 8;
+    uint16_t type : 5;
+    uint16_t dpl : 2;
+    uint16_t p : 1;
+    uint16_t offset31_16;  // only used by trap and interrupt gates
+} __attribute__((packed)) idt_entry_t;
+
+// Structure describing a pointer to the IDT gate table.
+// This format is required by the lidt instruction.
+typedef struct idt_ptr_st {
+    uint16_t limit;   // Limit of the table (ie. its size)
+    uint32_t base;    // Address of the first entry
+} __attribute__((packed)) idt_ptr_t;
+
+// Gates table
+static idt_entry_t idt[256];
+static idt_ptr_t   idt_ptr;
+
+// Defined in idt_asm.s
+void idt_load(idt_ptr_t *idt_ptr);
+
+// Build and return an IDT entry.
+// selector is the code segment selector to access the ISR
+// offset is the address of the ISR (for task gates, offset must be 0)
+// type indicates the IDT entry type
+// dpl is the privilege level required to call the associated ISR
+static idt_entry_t idt_build_entry(uint16_t selector, uint32_t offset, uint8_t type, uint8_t dpl) {
+    idt_entry_t entry;
+    entry.offset15_0 = offset & 0xffff;
+    entry.selector = selector;
+    entry.reserved = 0;
+    entry.type = type;
+    entry.dpl = dpl;
+    entry.p = 1;
+    entry.offset31_16 = (offset >> 16) & 0xffff;
+    return entry;
+}
+
+// Low level handler defined in idt_asm.s
+void _irq0();
+
+// IRQ handler
+void irq_handler(uint32_t irq_number) {
+    // TODO
+}
+
+void idt_init() {
+    idt_ptr.limit = sizeof(idt)-1;
+    idt_ptr.base  = (uint32_t)&idt;
+
+    // Clear up all entries
+    memset(idt, 0, sizeof(idt));
+
+    // Install handler for IRQ0
+    idt[0] = idt_build_entry(GDT_KERNEL_CODE_SELECTOR, (uint32_t)_irq0, TYPE_INTERRUPT_GATE, DPL_KERNEL);
+
+    idt_load(&idt_ptr);
+}
+
+
+===== guest/idt.h =====
+
+#ifndef _IDT_H_
+#define _IDT_H_
+
+void idt_init();
+
+#endif
+
+
+===== guest/Makefile =====
+
 OUT=guest.bin
 
 BAREMETAL_FLAGS=-m32 -march=i386 -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -fno-pie -static
@@ -147,73 +815,9 @@ clean:
 
 -include $(C_DEPS)
 
-=== ./guest/gpu.c ===
-#include "gpu.h"
-#include "pmio.h"
 
-// Variables globales (structure de config)
-gpu_mode_t gpu_mode = {640, 480, 60}; // Par défaut
+===== guest/pmio_asm.s =====
 
-// Initialisation du mode graphique avec stockage dans la struct
-void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz) {
-    // Mise à jour config locale
-    gpu_mode.width = width;
-    gpu_mode.height = height;
-    gpu_mode.refresh_hz = refresh_hz;
-
-    // 1. Commander l'init
-    outb(GPU_CMD_REG, GPU_CMD_GRAPHIC_INIT);
-
-    // 2. Envoyer les paramètres
-    outw(GPU_DATA_REG, width);
-    outw(GPU_DATA_REG, height);
-    outw(GPU_DATA_REG, refresh_hz);
-
-    // 3. Attendre le GPU
-    while (!(inb(GPU_STATUS_REG) & GPU_STATUS_READY)) { }
-}
-
-void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb) {
-    volatile uint8_t *fb = (volatile uint8_t *)GPU_FB_ADDR;
-    uint32_t offset = (y * gpu_mode.width + x) * 3;
-    fb[offset + 0] = (rgb >> 16) & 0xFF;  // R
-    fb[offset + 1] = (rgb >> 8)  & 0xFF;  // G
-    fb[offset + 2] = (rgb) & 0xFF;        // B
-}
-
-uint32_t gpu_getpixel(uint32_t x, uint32_t y) {
-    volatile uint8_t *fb = (volatile uint8_t *)GPU_FB_ADDR;
-    uint32_t offset = (y * gpu_mode.width + x) * 3;
-    uint8_t r = fb[offset + 0];
-    uint8_t g = fb[offset + 1];
-    uint8_t b = fb[offset + 2];
-    return (r << 16) | (g << 8) | b;
-}
-
-=== ./guest/pmio.h ===
-#ifndef _PMIO_H_
-#define _PMIO_H_
-
-#include <stdint.h>
-
-// Write a 8-bit value to the specified port
-void outb(uint16_t port, uint8_t data);
-// Read a 8-bit value from the specified port
-uint8_t inb(uint16_t port);
-
-// Write a 16-bit value to the specified port
-void outw(uint16_t port, uint16_t data);
-// Read a 16-bit value from the specified port
-uint16_t inw(uint16_t port);
-
-// Write a 32-bit value to the specified port
-void outd(uint16_t port, uint32_t data);
-// Read a 32-bit value from the specified port
-uint32_t ind(uint16_t port);
-
-#endif
-
-=== ./guest/pmio_asm.s ===
 global outb
 global inb
 global outw
@@ -262,531 +866,560 @@ ind:
     in      eax,dx
     ret
 
-=== ./guest/gpu.h ===
-#ifndef _GPU_H_
-#define _GPU_H_
+
+===== guest/pmio.h =====
+
+#ifndef _PMIO_H_
+#define _PMIO_H_
 
 #include <stdint.h>
-#include <stdbool.h>
 
-// Définition des registres PMIO
-#define GPU_CMD_REG 0xA       // Commande (écriture)
-#define GPU_STATUS_REG 0xA    // Statut (lecture)
-#define GPU_DATA_REG 0xB     // Données (paramètre mode/résolution/fréquence)
+// Write a 8-bit value to the specified port
+void outb(uint16_t port, uint8_t data);
+// Read a 8-bit value from the specified port
+uint8_t inb(uint16_t port);
 
-// Framebuffer MMIO
-#define GPU_FB_ADDR 0xE0000000
-#define GPU_FB_SIZE (WIDTH * HEIGHT * 3) // 16 bits par pixel
+// Write a 16-bit value to the specified port
+void outw(uint16_t port, uint16_t data);
+// Read a 16-bit value from the specified port
+uint16_t inw(uint16_t port);
 
-// Codes commande pour GPU_CMD_REG
-#define GPU_CMD_GRAPHIC_INIT 1          // Initialiser mode graphique
-
-// Bits du statut GPU_STATUS_REG (lecture)
-#define GPU_STATUS_READY 0x01           // GPU prêt (ready)
-
-// Structure de configuration graphique
-typedef struct {
-    uint32_t width;
-    uint32_t height;
-    uint32_t refresh_hz;
-} gpu_mode_t;
-
-// Prototype des fonctions driver
-void gpu_init_mode(uint16_t width, uint16_t height, uint16_t refresh_hz);
-void gpu_putpixel(uint32_t x, uint32_t y, uint32_t rgb);
-uint32_t gpu_getpixel(uint32_t x, uint32_t y);
+// Write a 32-bit value to the specified port
+void outd(uint16_t port, uint32_t data);
+// Read a 32-bit value from the specified port
+uint32_t ind(uint16_t port);
 
 #endif
 
-=== ./Makefile ===
-# TODO
-# Top-level Makefile
 
-.PHONY: all guest vmm run clean
+===== guest/stdio.c =====
 
-# Build everything
-all: guest vmm
-
-# Build guest binary
-guest:
-	$(MAKE) -C guest
-
-# Build hypervisor
-vmm:
-	$(MAKE) -C vmm
-
-# Run the hypervisor, loading guest.bin
-run: all
-	./vmm/hypervisor 16777216 ./guest/guest.bin ./vmm/disk.img
-
-# Clean everything
-clean:
-	$(MAKE) -C guest clean
-	$(MAKE) -C vmm clean
-
-=== ./vmm/hypervisor.c ===
-#include <stdio.h>
-#include <linux/kvm.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
-#include <err.h>
-#include <stdint.h>
-#include <sys/mman.h>
-#include <sys/types.h>
-#include <stdlib.h>
 #include <stdbool.h>
-#include <string.h>
-#include <pthread.h>
-#include "serial_handler.h"
-#include "state_machine.h"
-#include "gfx.h"
-#include "graphic_handler.h"
-#include <sys/stat.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include "stdio.h"
 
-#define MACHINE_TYPE 0
+// Print into buf in reverse, the value val in the given base.
+// The argument sign indicates whether the value is signed (true) or not (false).
+// The number of characters written is returned into length.
+static void printint_rev(char *buf, int *length, int val, int base, bool sign) {
+    static char digits[] = "0123456789ABCDEF";
+    int count = 0;
+    u_int x;
 
-// REGISTRES POUR LE DISQUE IDE
-// Status register on the secondary bus (read-only)
-#define DISK_STATUS_REG 0x177
-// Command register on the secondary bus (write-only)
-#define DISK_CMD_REG 0x177
-// Base data register on secondary bus (write-only)
-#define DISK_DATA_BASE_REG 0x170
+    if (sign && (sign = val < 0))
+        x = -val;
+    else
+        x = val;
 
-typedef struct {
-    struct kvm_run *run;
-    int vcpufd;
-} thread_input_t;
+    do {
+        buf[count++] = digits[x % base];
+    } while ((x /= base) != 0);
 
-// VARIABLES GLOBALES 
-// Affichage graphique
-gfx_mode_t gfx_mode = {};
-volatile int graphic_state = 0;
-bool graphic_created = false;
-gfx_context_t *ctxt = NULL;
-// Port série
-int serial_state = 0;
-bool COM1_config_done = 0;
-// Disque
-volatile int disk_state = 0;
-int disk_fd = -1;
-size_t disk_size = 0;
-int sector_count = 1;
-uint32_t lba_bits = 0;
-static uint16_t *sector_data; 
-static int sector_offset; 
+    if (sign)
+        buf[count++] = '-';
 
-// MACHINE A ETATS POUR LA LECTURE DU DISQUE IDE
-state_t ide_states[] = {
-    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
-    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Disk ready
-    { OP_WRITE, DISK_DATA_BASE_REG + 2, 0x1, 2, NULL }, // Sector count = 1
-    { OP_WRITE, DISK_DATA_BASE_REG+3, NULL, 2, NULL }, // LBA bits 0-7 (secteur faible)
-    { OP_WRITE, DISK_DATA_BASE_REG+4, NULL, 2, NULL }, // LBA bits 8-15
-    { OP_WRITE, DISK_DATA_BASE_REG+5, NULL, 2, NULL }, // LBA bits 16-23
-    { OP_WRITE, DISK_DATA_BASE_REG+6, NULL, 2, NULL }, // LBA bits 24-27 + flag LBA
-    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x20, 2, NULL }, // Command: read sectors with retry
-    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Wait again for drive to be ready
-    { OP_READ_INJECT, DISK_DATA_BASE_REG, NULL, 2, NULL }, // Sending disk data
-    { OP_EMUL_END, 0, 0, 0, NULL }
-};
-// Buffer pour stocket la lecture d'un secteur du disque
-static uint8_t sector_buffer[512];
+    buf[count] = 0;
+    *length = count;
+}
 
-void disk_io_handler(struct kvm_run *run, size_t disk_size, int* disk_state){
-    state_t actual_state = ide_states[*disk_state];
-    
-    // DEBUG: Afficher l'état actuel et le port
-    printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", 
-           *disk_state, 
-           run->io.port,
-           run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
-    
-    if (actual_state.op == OP_WRITE_EQUAL) {
-        if (run->io.direction == KVM_EXIT_IO_OUT) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
+int snprintf(char *dest, int size, char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int count = vsnprintf(dest, size, fmt, args);
+    va_end(args);
+    return count;
+}
 
-            switch (run->io.size) {
-                case 1: value = *(uint8_t *)addr; break;
-                case 2: value = *(uint16_t *)addr; break;
-                case 4: value = *(uint32_t *)addr; break;
+// Helper macro used in vsnprintf
+#define putc(c)     \
+    if (size > 0) { \
+        *dest = c;  \
+        dest++;     \
+        size--;     \
+        count++;    \
+    }
+
+int vsnprintf(char *dest, int size, const char *fmt, va_list args) {
+    char buf[size+1];
+    int len;
+    int count = 0;
+    while (*fmt) {
+        if (*fmt == '%') {  // found an argument
+            fmt++;
+            if (*fmt == 0)  // missing value after %
+                break;
+            switch (*fmt) {
+                case 'c':
+                    {
+                        int c = va_arg(args, int);
+                        putc(c)
+                    }
+                    break;
+                case 's':
+                    {
+                        char *s = va_arg(args, char *);
+                        while (*s) {
+                            putc(*s)
+                            s++;
+                        }
+                    }
+                    break;
+                case 'd':
+                    {
+                        int n = va_arg(args, int);
+                        printint_rev(buf, &len, n, 10, true);
+                        while (len) putc(buf[--len]);
+                    }
+                    break;
+                case 'u':
+                    {
+                        u_int n = va_arg(args, u_int);
+                        printint_rev(buf, &len, n, 10, false);
+                        while (len) putc(buf[--len]);
+                    }
+                    break;
+                case 'x':
+                    {
+                        int n = va_arg(args, int);
+                        printint_rev(buf, &len, n, 16, false);
+                        while (len) putc(buf[--len]);
+                    }
+                    break;
+                case '%':
+                    putc('%')
+                    break;
                 default:
-                    fprintf(stderr, "Unsupported size\n");
-                    value = 0;
+                    // unkown argument, ignore it!
                     break;
             }
-
-            printf("[DISK DEBUG] OP_WRITE_EQUAL - Port 0x%x, Reçu: 0x%x, Attendu: 0x%x\n", 
-                   actual_state.port, value, actual_state.value);
-
-            if(value == actual_state.value){
-                printf("[DISK DEBUG] Passage à l'état %d\n", *disk_state + 1);
-                (*disk_state)++;
-
-                if(actual_state.value == 0x20){
-                    printf("[DISK DEBUG] Commande READ, LBA=0x%x\n", lba_bits);
-                    read_sector(lba_bits);
-                    // CORRECTION: Initialiser les pointeurs
-                    sector_data = (uint16_t*)sector_buffer;
-                    sector_offset = 0;
-                    printf("[DISK DEBUG] Secteur lu, 256 mots prêts\n");
-                }
-            }
         }
-    }
-    else if(actual_state.op == OP_WRITE){
-        if (run->io.direction == KVM_EXIT_IO_OUT) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
-
-            switch (run->io.size) {
-                case 1: value = *(uint8_t *)addr; break;
-                case 2: value = *(uint16_t *)addr; break;
-                case 4: value = *(uint32_t *)addr; break;
-                default: value = 0; break;
-            }
-
-            printf("[DISK DEBUG] OP_WRITE - Port 0x%x, Valeur: 0x%x\n", 
-                   actual_state.port, value);
-
-            if(actual_state.port == DISK_DATA_BASE_REG + 2){
-                sector_count = value;
-                printf("[DISK DEBUG] Sector count = %d\n", sector_count);
-            }
-            else if (actual_state.port == DISK_DATA_BASE_REG + 3) {
-                lba_bits = (lba_bits & 0xFFFFFF00) | value;
-                printf("[DISK DEBUG] LBA 0-7: 0x%x, Total: 0x%x\n", value, lba_bits);
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 4) {
-                lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8);
-                printf("[DISK DEBUG] LBA 8-15: 0x%x, Total: 0x%x\n", value, lba_bits);
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 5) {
-                lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16);
-                printf("[DISK DEBUG] LBA 16-23: 0x%x, Total: 0x%x\n", value, lba_bits);
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 6) {
-                lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24);
-                printf("[DISK DEBUG] LBA 24-27: 0x%x, Total: 0x%x\n", value, lba_bits);
-            }
-
-            (*disk_state)++;
+        else {
+            putc(*fmt)
         }
+        fmt++;
     }
-    else if (actual_state.op == OP_READ_INJECT) {
-        if (run->io.direction == KVM_EXIT_IO_IN) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
 
-            if(actual_state.port == DISK_DATA_BASE_REG){
-                // CORRECTION: Injecter la donnée
-                uint16_t val = sector_data[sector_offset];
-                
-                printf("[DISK DEBUG] Envoi mot %d/256: 0x%04x\n", sector_offset, val);
-                
-                *((uint16_t *)addr) = val;  // <- MANQUAIT!
-                
-                sector_offset++;
-                if(sector_offset >= 256){
-                    printf("[DISK DEBUG] Transfert terminé\n");
-                    (*disk_state)++;
-                }
-            }
-            else{
-                switch (run->io.size) {
-                    case 1: *addr = actual_state.value; break;
-                    case 2: *((uint16_t *)addr) = actual_state.value; break;
-                    case 4: *((uint32_t *)addr) = actual_state.value; break;
-                }
-                printf("[DISK DEBUG] Injection statut: 0x%x\n", actual_state.value);
-                (*disk_state)++;
-            }
-        }
-    } else if (actual_state.op == OP_EMUL_END) {
-        printf("[DISK DEBUG] Reset état\n");
-        (*disk_state) = 0;
-    }
+    *dest = 0;
+    return count;
 }
 
 
-void *vCPU_thread(void *arg) {
-    thread_input_t *args = (thread_input_t *)arg;
-    struct kvm_run *run = args->run;
-    int vcpufd = args->vcpufd;
-    bool done = false;
-    
-    while(!done){
-        // Runs the vCPU until encountering a VM_EXIT (blocking call)
-        if (ioctl(vcpufd, KVM_RUN, NULL) < 0)
-            err(1, "Error: KVM_RUN");
-        
-        switch (run->exit_reason) { // See struct kvm_run in "(6) Create a vCPU"
-            case KVM_EXIT_IO:
-                // Port-Mapped I/O (PMIO)
-                if(run->io.port >= COM1_PORT && run->io.port <= COM1_PORT+5){
-                    // Serial port 
-                    serial_io_handler(run, &serial_state, &COM1_config_done);
-                }
-                if(run->io.port == GRAPHIC_DATA_BASE_REG || run->io.port == GRAPHIC_STATUS_REG || run->io.port == GRAPHIC_CMD_REG){
-                    // Affichage graphique
-                    graphic_io_handler(run, &graphic_state, &gfx_mode);
-                }
-                if(run->io.port == DISK_DATA_BASE_REG || run->io.port == DISK_STATUS_REG || run->io.port == DISK_CMD_REG){
-                    // Affichage graphique
-                    disk_io_handler(run, disk_size, &disk_state);
-                }
-                break;
+===== guest/stdio.h =====
 
-            case KVM_EXIT_MMIO:
-                // Memory-Mapped I/O (MMIO)
-                break;
+#ifndef _STDIO_H_
+#define _STDIO_H_
 
-            case KVM_EXIT_HLT:
-                //munmap(mem, ram_size);
-                done = true;
-                break;
+#include <stdarg.h>
 
-            case KVM_EXIT_SHUTDOWN:
-            case KVM_EXIT_FAIL_ENTRY:
-            case KVM_EXIT_INTERNAL_ERROR:
-            default:
-                fprintf(stderr, "KVM error or unexpected exit: %d\n", run->exit_reason);
-                done = true;
-                break;
-        }
+// Writes at most size characters (including terminal 0) of the formatted string fmt
+// into buffer dest.
+// args are the variable length arguments as a va_list.
+// Returns the number of characters written.
+int vsnprintf(char *dest, int size, const char *fmt, va_list args);
+
+// Writes at most size characters (including terminal 0) of the formatted string fmt
+// into buffer dest.
+// Any arbitrary number of arguments can be passed after fmt.
+// Returns the number of characters written.
+int snprintf(char *dest, int size, char *fmt, ...);
+
+#endif
+
+
+===== guest/utils.c =====
+
+#include "utils.h"
+
+#define X 123456789
+#define Y 987654321
+#define Z 43219876
+
+static uint32_t seed = 6543217;
+static uint32_t x = X;
+static uint32_t y = Y;
+static uint32_t z = Z;
+
+void srand(u_int _seed) {
+    seed = _seed;
+    x = X;
+    y = Y;
+    z = Z;
+}
+
+// Implementation of Marsaglia JKISS RNG uses 64-bit value and 2x multiplies
+// Source: https://github.com/SpiNNakerManchester/spinn_common/tree/master
+u_int rand() {
+    x = 314527869 * x + 1234567;
+    y ^= y << 5;
+    y ^= y >> 7;
+    y ^= y << 22;
+    uint64_t t = 4294584393ULL * z + seed;
+    seed = t >> 32;
+    z = t;
+
+    return (uint32_t) (x + y + z);
+}
+
+void memset(void *dst, uint8_t value, u_int count) {
+    uint8_t *d = dst;
+    while (count--) {
+        *d++ = value;
     }
+}
+
+void memcpy(void *dst, void *src, u_int count) {
+    uint8_t *d = dst;
+    uint8_t *s = src;
+    while (count--)
+        *d++ = *s++;
+}
+
+
+===== guest/utils.h =====
+
+#ifndef _UTILS_H_
+#define _UTILS_H_
+
+#include <stdint.h>
+#include <sys/types.h>
+
+void srand(u_int _seed);
+u_int rand();
+
+void memset(void *dst, uint8_t value, u_int count);
+void memcpy(void *dst, void *src, u_int count);
+
+#endif
+
+===== guest/x86.h =====
+
+#ifndef _X86_H_
+#define _X86_H_
+
+// Disable hardware interrupts.
+static inline void cli() {
+    asm volatile("cli");
+}
+
+// Enable hardware interrupts.
+static inline void sti() {
+    asm volatile("sti");
+}
+
+// Halt the processor.
+// External interrupts wake up the CPU, hence the cli instruction.
+static inline void halt() {
+    while (1) asm volatile("cli\nhlt");
+}
+
+#endif
+
+
+===== vmm/disk/create_disk.c =====
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+int main(int argc, char *argv[]) {
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s <filename> <size_in_bytes>\n", argv[0]);
+        return 1;
+    }
+
+    char *filename = argv[1];
+    long size = atol(argv[2]);
+    if (size <= 0) {
+        fprintf(stderr, "Invalid size\n");
+        return 1;
+    }
+
+    FILE *f = fopen(filename, "wb");
+    if (!f) {
+        perror("fopen");
+        return 1;
+    }
+
+    // On se déplace à la fin et on écrit un octet nul pour 'étendre' le fichier
+    if (fseek(f, size - 1, SEEK_SET) != 0) {
+        perror("fseek");
+        fclose(f);
+        return 1;
+    }
+
+    fputc(0, f);
+    fclose(f);
+    return 0;
+}
+
+
+===== vmm/gfx.c =====
+
+/// @file gfx.c
+/// @author Florent Gluck
+/// @date 2016-2024
+/// Helper routines for super simple graphics rendering.
+/// Requires the SDL2 library.
+
+#include "gfx.h"
+#include <signal.h>
+
+/// Create a fullscreen graphic window.
+/// @param title window title.
+/// @param width window's width in pixels.
+/// @param height window's height in pixels.
+/// @return a pointer to the graphic context or NULL if it failed.
+gfx_context_t* gfx_create(char *title, int width, int height) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "%s", SDL_GetError());
+        goto error;
+    }
+    // Restore SIGINT's default behavior so that we can use CTRL-C to stop the program
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = SIG_DFL;
+	if (sigaction(SIGINT, &act, NULL) < 0) {
+		perror("sigaction");
+		exit(1);
+	}
+
+    // These a just for reference:
+    // SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    // SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");  // opengl, opengles2, software
+    // SDL_SetHint(SDL_HINT_RENDER_OPENGL_SHADERS, "0");
+    // SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    // SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_PING, "0");
+    // SDL_SetHint(SDL_HINT_VIDEO_X11_XVIDMODE, "0");
+
+    SDL_Window *window = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height, SDL_WINDOW_OPENGL|SDL_WINDOW_RESIZABLE);
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    SDL_Texture *background_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
+
+    gfx_context_t *ctxt = malloc(sizeof(gfx_context_t));
+
+    // Retrieve the background texture's pitch
+    uint8_t *unused;
+    SDL_LockTexture(background_texture, NULL, (void **)&unused, &ctxt->pitch);
+    SDL_UnlockTexture(background_texture);
+
+    pixel_t *background = malloc(ctxt->pitch*height);
+    if (!window || !renderer || !background_texture || !background || !ctxt) goto error;
+
+    ctxt->renderer = renderer;
+    ctxt->background_texture = background_texture;
+    ctxt->window = window;
+    ctxt->width = width;
+    ctxt->height = height;
+    ctxt->background = background;
+
+    SDL_ShowCursor(SDL_DISABLE);
+    gfx_background_clear(ctxt, GFX_COL_BLACK);
+    return ctxt;
+
+error:
     return NULL;
 }
 
-// LECTURE DU DISQUE IDE
-void read_sector(int sector) {
-    off_t offset = sector * 512;
-    
-    printf("[READ_SECTOR] Lecture secteur %d à offset %ld\n", sector, offset);
-    
-    if (offset + 512 > disk_size) {
-        fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
-        memset(sector_buffer, 0, 512);
-        return;
-    }
-    
-    ssize_t bytes_read = pread(disk_fd, sector_buffer, 512, offset);
-    if (bytes_read != 512) {
-        fprintf(stderr, "Failed to read sector %u (read %zd bytes)\n", sector, bytes_read);
-        memset(sector_buffer, 0, 512);
-    } else {
-        printf("[READ_SECTOR] Secteur %d lu avec succès\n", sector);
+/// Draw a pixel in the background buffer.
+/// @param ctxt graphic context.
+/// @param x x coordinate of the pixel.
+/// @param y y coordinate of the pixel.
+/// @param color pixel color.
+void gfx_background_putpixel(gfx_context_t *ctxt, int x, int y, pixel_t color) {
+    if (x < ctxt->width && y < ctxt->height) {
+        ctxt->background[ctxt->pitch/sizeof(pixel_t)*y+x] = color;
     }
 }
 
-
-int main(int argc, char **argv) {
-    if (argc < 4) {
-    err(1, "Usage: %s <ram_size> <guest_path> <disk_image>", argv[0]);
-    }   
-
-    u_int ram_size = atoi(argv[1]);
-    char *guest_path = argv[2];
-    char *disk_path = argv[3];
-
-    // Check the KVM version
-    int kvmfd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-    if (kvmfd < 0)
-        err(1, "Failed opening kvm device");
-
-    int version = ioctl(kvmfd, KVM_GET_API_VERSION, NULL);
-    if (version < 0)
-        err(1, "KVM_GET_API_VERSION failed");
-
-    if (version != KVM_API_VERSION)
-        errx(1, "Error: KVM_GET_API_VERSION %d, expected %d!", version, KVM_API_VERSION);
-
-    // Open the KVM file descriptor
-    int vmfd = ioctl(kvmfd, KVM_CREATE_VM, MACHINE_TYPE);
-    if (vmfd < 0)
-        err(1, "Error: KVM_CREATE_VM failed");
-
-    // Allocate the RAM memory
-    uint8_t *mem = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED)
-        err(1, "Error: failed allocating guest memory");
-
-    struct kvm_userspace_memory_region memreg = {
-        .slot = 0,
-        .guest_phys_addr = 0,
-        .memory_size = ram_size,
-        .userspace_addr = (uint64_t)mem,
-        .flags = 0
-    };
-
-    if (ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg) < 0)
-        err(1, "Error: KVM_SET_USER_MEMORY_REGION");
-
-    // Creating VCPU
-    int vcpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
-    if (vcpufd < 0)
-        err(1, "Error: KVM_CREATE_VCPU");
-
-    int vcpu_mmap_sz = ioctl(kvmfd, KVM_GET_VCPU_MMAP_SIZE, NULL);
-    if (vcpu_mmap_sz < 0)
-        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE");
-
-    if (vcpu_mmap_sz < sizeof(struct kvm_run))
-        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE unexpectedly small");
-
-    struct kvm_run *run = mmap(NULL, vcpu_mmap_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpufd, 0);
-    if (run == MAP_FAILED)
-        err(1, "Error: Failed to mmap vCPU");
-
-    // Initialize vCPU registers
-    struct kvm_sregs sregs;
-    if (ioctl(vcpufd, KVM_GET_SREGS, &sregs) < 0)
-        err(1, "Error: KVM_GET_SREGS");
-
-    sregs.cs.base = 0;
-    sregs.cs.selector = 0;
-    sregs.ds.base = 0;
-    sregs.ds.selector = 0;
-    sregs.es.base = 0;
-    sregs.es.selector = 0;
-    sregs.ss.base = 0;
-    sregs.ss.selector = 0;
-
-    if (ioctl(vcpufd, KVM_SET_SREGS, &sregs) < 0)
-        err(1, "Error: KVM_SET_SREGS");
-
-    // Instruction pointer
-    struct kvm_regs regs;
-    memset(&regs, 0, sizeof(regs));
-    regs.rip = 0;
-    regs.rsp = ram_size;
-    regs.rflags = 0x2;
-
-    if (ioctl(vcpufd, KVM_SET_REGS, &regs) < 0)
-        err(1, "Error: KVM_SET_REGS");
-
-    // Load guest binary
-    int fd = open(guest_path, O_RDONLY);
-    if (fd < 0)
-        err(1, "Failed to open guest.bin");
-
-    read(fd, mem, ram_size);
-    close(fd);
-    // Allouer le framebuffer à la taille max supportée
-    size_t max_fb_size = compute_framebuffer_size(1920, 1080);
-    uint8_t* framebuffer = allocate_framebuffer(vmfd, max_fb_size);
-
-    // Thread for vCPU
-    pthread_t vCPU_th;
-    thread_input_t args = { .run = run, .vcpufd = vcpufd };
-    if (pthread_create(&vCPU_th, NULL, vCPU_thread, &args) != 0)
-        err(1, "pthread_create");
-
-    // Chargement du disque IDE
-    disk_fd = open(disk_path, O_RDWR);
-    if (disk_fd < 0) {
-        err(1, "Failed to open disk image: %s", disk_path);
-    }
-
-    struct stat st;
-    if (fstat(disk_fd, &st) < 0) {
-        err(1, "Failed to stat disk image");
-    }
-    disk_size = st.st_size;
-
-    // Boucle de l'affichage graphique
-    bool done = false;
-    while (!done) {
-        if (gfx_keypressed() == SDLK_ESCAPE) {
-            printf("ESC key pressed: Leaving VM...\n");
-            done = true;
-        }
-
-        state_t actual_state = graphic_states[graphic_state];
-
-        if(actual_state.op == OP_EMUL_END){ 
-            if(!graphic_created){
-                // Vérifier que le mode a bien été validé
-                if (gfx_mode.width > 0 && gfx_mode.height > 0) {
-                    printf("Démarrage de l'affichage %dx%d@%dHz\n",
-                           gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
-                    ctxt = gfx_create("VM Display", gfx_mode.width, gfx_mode.height);
-                    graphic_created = true;
-                }
-            } else {
-                update_display_data(framebuffer, ctxt, gfx_mode);
-                unsigned int delay_us = 1000000 / gfx_mode.refresh_rate;
-                usleep(delay_us);
-            }
+/// Clear the background buffer.
+/// @param ctxt graphic context.
+/// @param color fill color.
+void gfx_background_clear(gfx_context_t *ctxt, pixel_t color) {
+    for (int j = 0; j < ctxt->height; j++) {
+        for (int i = 0; i < ctxt->width; i++) {
+            ctxt->background[ctxt->pitch/sizeof(pixel_t)*j+i] = color;
         }
     }
+}
 
-    pthread_join(vCPU_th, NULL);
-    
-    if (ctxt) gfx_destroy(ctxt);
-    munmap(framebuffer, max_fb_size);
-    close(kvmfd);
+/// Copy the background buffer to the display buffer.
+/// @param ctxt graphic context.
+void gfx_background_update(gfx_context_t *ctxt) {
+    SDL_UpdateTexture(ctxt->background_texture, NULL, ctxt->background, ctxt->width*sizeof(pixel_t));
+    SDL_RenderCopy(ctxt->renderer, ctxt->background_texture, NULL, NULL);
+}
+
+/// Show the display buffer.
+/// @param ctxt graphic context.
+void gfx_present(gfx_context_t *ctxt) {
+    SDL_RenderPresent(ctxt->renderer);
+}
+
+/// Destroy a graphic window.
+/// @param ctxt graphic context.
+void gfx_destroy(gfx_context_t *ctxt) {
+    SDL_ShowCursor(SDL_ENABLE);
+    SDL_DestroyTexture(ctxt->background_texture);
+    SDL_DestroyRenderer(ctxt->renderer);
+    SDL_DestroyWindow(ctxt->window);
+    free(ctxt->background);
+    ctxt->background_texture = NULL;
+    ctxt->renderer = NULL;
+    ctxt->window = NULL;
+    ctxt->background = NULL;
+    SDL_Quit();
+    free(ctxt);
+}
+
+/// If a key was pressed, returns its key code.
+/// IMPORTANT: This is a non-blocking call!
+/// List of key codes: https://wiki.libsdl.org/SDL_Keycode
+/// @return the key that was pressed or 0 if none was pressed.
+SDL_Keycode gfx_keypressed() {
+    SDL_Event event;
+    if (SDL_PollEvent(&event)) {
+        if (event.type == SDL_KEYDOWN)
+            return event.key.keysym.sym;
+    }
     return 0;
 }
-=== ./vmm/serial_handler.h ===
-#ifndef SERIAL_HANDLER_H
-#define SERIAL_HANDLER_H
 
-#include "state_machine.h"
-#include <linux/kvm.h>
+/// Load a sprite from an image file (png, jpg, etc.).
+/// @param ctxt graphic context.
+/// @param filename path to the file to load.
+/// @return a pointer to the sprite or NULL in case of failure.
+/// When not needed anymore, deallocate it with gfx_sprite_destroy.
+SDL_Texture *gfx_sprite_load(gfx_context_t *ctxt, char *filename) {
+    SDL_Surface *sprite_surface = IMG_Load(filename);
+    // Failed loading sprite.
+    if (!sprite_surface) {
+        return NULL;
+    }
 
-#define COM1_PORT 0x3F8  // Adresse I/O de COM1
+    SDL_Texture *sprite_texture = SDL_CreateTextureFromSurface(ctxt->renderer, sprite_surface);
+    if (!sprite_texture) {
+        return NULL;
+    }
+    SDL_FreeSurface(sprite_surface);  // Only the texture is needed
 
-// MACHINE A ETATS POUR LE PORT SERIE 
-static const state_t serial_states[] = {
-    { OP_WRITE_EQUAL,  COM1_PORT + 1, 0x00, 1, NULL },  // Disable all interrupts
-    { OP_WRITE_EQUAL,  COM1_PORT + 3, 0x80, 1, NULL },  // Enable DLAB (set baud rate divisor)
-    { OP_WRITE_EQUAL,  COM1_PORT + 0, 0x03, 1, NULL },  // Divisor low byte (38400 baud)
-    { OP_WRITE_EQUAL,  COM1_PORT + 1, 0x00, 1, NULL },  // Divisor high byte
-    { OP_WRITE_EQUAL,  COM1_PORT + 3, 0x03, 1, NULL },  // 8 bits, no parity, one stop bit
-    { OP_WRITE_EQUAL,  COM1_PORT + 2, 0xC7, 1, NULL },  // Enable FIFO, clear, 14-byte threshold
-    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x0B, 1, NULL },  // IRQs enabled, RTS/DSR set
-    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x1E, 1, NULL },  // Loopback mode
-    { OP_WRITE_EQUAL,  COM1_PORT + 0, 0xAE, 1, NULL },  // Send test byte
-    { OP_READ_INJECT,  COM1_PORT + 0, 0xAE, 1, NULL },  // Expect same byte back (loopback test)
-    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x0F, 1, NULL },  // Exit loopback, enable normal operation
-    { OP_EMUL_END,     0, 0, 0, NULL }                  // End of emulation
-};
+    return sprite_texture;
+}
 
-void serial_io_handler(const struct kvm_run *run,int *state, bool *COM1_config_done);
+/// Create a sprite from in-memory RGBA8888 pixels.
+/// @param ctxt graphic context.
+/// @param pixels array of pixels composing the sprite.
+/// @param width sprite's width in pixels.
+/// @param height sprite's height in pixels.
+/// @return a pointer to the sprite or NULL in case of failure.
+/// When not needed anymore, deallocate it with gfx_sprite_destroy.
+SDL_Texture *gfx_sprite_create(gfx_context_t *ctxt, uint8_t *pixels, int width, int height) {
+    SDL_Texture *tex = SDL_CreateTexture(ctxt->renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, width, height);
+    if (!tex) {
+        return NULL;
+    }
+    
+    // Force renderer to use alpha blending when rendering the sprite.
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
 
-#endif 
+    pixel_t *dst_pixels;
+    pixel_t *src_pixels = (pixel_t *)pixels;
+    int pitch;
+    if (SDL_LockTexture(tex, NULL, (void **)&dst_pixels, &pitch) != 0) {
+        SDL_DestroyTexture(tex);
+        return NULL;
+    }
+    for (int j = 0; j < height; j++) {
+        for (int i = 0; i < width; i++) {
+            dst_pixels[pitch/sizeof(pixel_t)*j+i] = *src_pixels;
+            src_pixels++;
+        }
+    }
+    SDL_UnlockTexture(tex);
 
-=== ./vmm/Makefile ===
-# Compilateur
-CC = gcc
+    return tex;
+}
 
-# Options de compilation
-CFLAGS = -Wall -Wextra -O2
+/// Destroy a sprite that was loaded/created with gfx_sprite_load/gfx_sprite_create.
+/// @param ctxt graphic context.
+/// @param sprite the sprite (texture) to destroy.
+void gfx_sprite_destroy(SDL_Texture *sprite) {
+    SDL_DestroyTexture(sprite);
+}
 
-# Nom de l'exécutable
-TARGET = hypervisor
+/// Render a sprite at the specified position.
+/// @param context graphic context.
+/// @param sprite the sprite (texture) to render.
+/// @param x sprite's x coordinate.
+/// @param y sprite's y coordinate.
+/// @param sprite_width sprite's display width in pixels.
+/// @param sprite_height sprite's display height in pixels.
+void gfx_sprite_render(gfx_context_t *ctxt, SDL_Texture *sprite, int x, int y, int sprite_width, int sprite_height) {
+    SDL_Rect dst_rect = { x, y, sprite_width, sprite_height };
+    SDL_RenderCopy(ctxt->renderer, sprite, NULL, &dst_rect);
+}
 
-# Fichiers sources et objets
-SRC = hypervisor.c serial_handler.c gfx.c graphic_handler.c
-OBJ = $(SRC:.c=.o)
 
-# Règle par défaut
-all: $(TARGET)
+===== vmm/gfx.h =====
 
-# Construction de l'exécutable
-$(TARGET): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ -lSDL2 -lSDL2_image
+#ifndef _GFX_H_
+#define _GFX_H_
 
-# Compilation des .c en .o
-%.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@ 
+#include <stdint.h>
+#include <stdbool.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
 
-# Nettoyage
-clean:
-	rm -f $(OBJ) $(TARGET)
+#define GFX_RGB(r,g,b) ((pixel_t){b,g,r,0})
 
-# Pour éviter les conflits avec des fichiers du même nom
-.PHONY: all clean
-=== ./vmm/graphic_handler.c ===
+#define GFX_COL_BLACK  GFX_RGB(0,0,0)
+#define GFX_COL_RED    GFX_RGB(0,0,255)
+#define GFX_COL_GREEN  GFX_RGB(0,255,0)
+#define GFX_COL_BLUE   GFX_RGB(255,0,0)
+#define GFX_COL_CYAN   GFX_RGB(255,255,0)
+#define GFX_COL_PURPLE GFX_RGB(255,0,255)
+#define GFX_COL_YELLOW GFX_RGB(0,255,255)
+#define GFX_COL_WHITE  GFX_RGB(255,255,255)
+
+// Structure of a pixel: 32-bits (ARGB)
+typedef struct __attribute__ ((__packed__)) {
+    uint8_t b;
+    uint8_t g;
+    uint8_t r;
+    uint8_t a;
+} pixel_t;
+
+typedef struct {
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_Texture *background_texture;
+    pixel_t *background;
+    int pitch;
+    int width;
+    int height;
+} gfx_context_t;
+
+gfx_context_t* gfx_create(char *text, int width, int height);
+void gfx_destroy(gfx_context_t *ctxt);
+
+void gfx_background_putpixel(gfx_context_t *ctxt, int x, int y, pixel_t color);
+void gfx_background_clear(gfx_context_t *ctxt, pixel_t color);
+void gfx_background_update(gfx_context_t *ctxt);
+
+SDL_Texture *gfx_sprite_load(gfx_context_t *ctxt, char *filename);
+SDL_Texture *gfx_sprite_create(gfx_context_t *ctxt, uint8_t *pixels, int width, int height);
+void gfx_sprite_destroy(SDL_Texture *sprite);
+void gfx_sprite_render(gfx_context_t *ctxt, SDL_Texture *sprite, int x, int y, int sprite_width, int sprite_height);
+
+void gfx_present(gfx_context_t *ctxt);
+
+SDL_Keycode gfx_keypressed();
+
+#endif
+
+
+===== vmm/graphic_handler.c =====
+
 #include "graphic_handler.h"
 #include "stdbool.h"
 #include <linux/kvm.h>
@@ -902,7 +1535,7 @@ uint8_t* allocate_framebuffer(int vmfd, size_t size) {
     return framebuffer;
 }
 
-void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode) {
+void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode, sprite_t* sprites) {
     for (uint32_t y = 0; y < gfx_mode.height; y++) {
         for (uint32_t x = 0; x < gfx_mode.width; x++) {
             int index = (y * gfx_mode.width + x) * 3;
@@ -915,9 +1548,20 @@ void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode) 
         }
     }
     gfx_background_update(ctxt);
+
+    for (int i = 0; i < MAX_SPRITES; i++) {
+        if (sprites[i].active && sprites[i].visible && sprites[i].texture) {
+            gfx_sprite_render(ctxt, sprites[i].texture, 
+                            sprites[i].x, sprites[i].y, 
+                            sprites[i].width, sprites[i].height);
+        }
+    }
+
     gfx_present(ctxt);
 }
-=== ./vmm/graphic_handler.h ===
+
+===== vmm/graphic_handler.h =====
+
 #ifndef GRAPHIC_HANDLER_H
 #define GRAPHIC_HANDLER_H
 
@@ -935,6 +1579,18 @@ void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode) 
 #define GRAPHIC_DATA_BASE_REG 0xB 
 // Framebuffer register
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
+
+#define MAX_SPRITES 256
+
+typedef struct {
+    SDL_Texture *texture; // La texture SDL créée à partir des pixels du guest
+    uint32_t width;
+    uint32_t height;
+    uint32_t x;
+    uint32_t y;
+    bool visible;
+    bool active; // Pour savoir si ce slot est utilisé
+} sprite_t;
 
 static const state_t graphic_states[] = {
     // Machine à états pour la config graphique
@@ -970,10 +1626,634 @@ bool is_mode_supported(uint16_t width, uint16_t height, uint16_t refresh);
 void graphic_io_handler(struct kvm_run *run, volatile int* graphic_state, gfx_mode_t* gfx_mode);
 size_t compute_framebuffer_size(uint32_t width, uint32_t height);
 uint8_t* allocate_framebuffer(int vmfd, size_t size);
-void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode);
+void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode, sprite_t* sprites);
 
 #endif 
-=== ./vmm/serial_handler.c ===
+
+===== vmm/hypervisor.c =====
+
+#include <stdio.h>
+#include <linux/kvm.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <err.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <pthread.h>
+#include "serial_handler.h"
+#include "state_machine.h"
+#include "gfx.h"
+#include "graphic_handler.h"
+#include <sys/stat.h>
+
+#define MACHINE_TYPE 0
+
+// REGISTRES POUR LE DISQUE IDE
+// Status register on the secondary bus (read-only)
+#define DISK_STATUS_REG 0x177
+// Command register on the secondary bus (write-only)
+#define DISK_CMD_REG 0x177
+// Base data register on secondary bus (write-only)
+#define DISK_DATA_BASE_REG 0x170
+// Hypercalls
+#define HYPERCALL_PORT 0x500
+
+typedef struct {
+    uint8_t val;
+    uint64_t ptr;  // a pointer
+} __attribute__((packed)) params_t;
+
+// Après les #define existants, ajoutez :
+
+// Hypercall IDs (doivent correspondre au guest)
+#define HC_PRINT_ID        1
+#define HC_READ_SECTOR_ID  2
+#define HC_TIMER_ID        3
+#define HC_SPRITE_DEF_ID   4
+#define HC_SPRITE_VIS_ID   5
+#define HC_SPRITE_POS_ID   6
+
+// Tableau global de sprites
+sprite_t sprites[MAX_SPRITES];
+
+// Structures pour les paramètres (DOIVENT être identiques au guest)
+typedef struct {
+    uint32_t sector;
+    uint64_t buffer_ptr;
+} __attribute__((packed)) hc_disk_t;
+
+typedef struct {
+    uint32_t usec;
+} __attribute__((packed)) hc_timer_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t width;
+    uint32_t height;
+    uint64_t data_ptr;
+} __attribute__((packed)) hc_sprite_def_t;
+
+typedef struct {
+    uint8_t id;
+    uint8_t visible;
+} __attribute__((packed)) hc_sprite_vis_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t x;
+    uint32_t y;
+} __attribute__((packed)) hc_sprite_pos_t;
+
+// Variables globales pour l'hypercall buffer
+static uint8_t *hypercall_buffer = NULL;
+static uint64_t hypercall_buffer_gpa = 0; // Guest Physical Address
+
+typedef struct {
+    struct kvm_run *run;
+    int vcpufd;
+    uint8_t *mem;        
+    size_t ram_size;     
+} thread_input_t;
+
+// VARIABLES GLOBALES 
+// Affichage graphique
+gfx_mode_t gfx_mode = {};
+volatile int graphic_state = 0;
+bool graphic_created = false;
+gfx_context_t *ctxt = NULL;
+// Port série
+int serial_state = 0;
+bool COM1_config_done = 0;
+// Disque
+volatile int disk_state = 0;
+int disk_fd = -1;
+size_t disk_size = 0;
+int sector_count = 1;
+uint32_t lba_bits = 0;
+static uint16_t *sector_data; 
+static int sector_offset; 
+
+// MACHINE A ETATS POUR LA LECTURE DU DISQUE IDE
+state_t ide_states[] = {
+    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
+    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Disk ready
+    { OP_WRITE, DISK_DATA_BASE_REG + 2, 0x1, 2, NULL }, // Sector count = 1
+    { OP_WRITE, DISK_DATA_BASE_REG+3, NULL, 2, NULL }, // LBA bits 0-7 (secteur faible)
+    { OP_WRITE, DISK_DATA_BASE_REG+4, NULL, 2, NULL }, // LBA bits 8-15
+    { OP_WRITE, DISK_DATA_BASE_REG+5, NULL, 2, NULL }, // LBA bits 16-23
+    { OP_WRITE, DISK_DATA_BASE_REG+6, NULL, 2, NULL }, // LBA bits 24-27 + flag LBA
+    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x20, 2, NULL }, // Command: read sectors with retry
+    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Wait again for drive to be ready
+    { OP_READ_INJECT, DISK_DATA_BASE_REG, NULL, 2, NULL }, // Sending disk data
+    { OP_EMUL_END, 0, 0, 0, NULL }
+};
+// Buffer pour stocket la lecture d'un secteur du disque
+static uint8_t sector_buffer[512];
+
+// LECTURE DU DISQUE IDE
+void read_sector(int sector) {
+    off_t offset = sector * 512;
+    
+    
+    if (offset + 512 > disk_size) {
+        fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
+        memset(sector_buffer, 0, 512);
+        return;
+    }
+    
+    ssize_t bytes_read = pread(disk_fd, sector_buffer, 512, offset);
+    if (bytes_read != 512) {
+        fprintf(stderr, "Failed to read sector %u (read %zd bytes)\n", sector, bytes_read);
+        memset(sector_buffer, 0, 512);
+    } 
+}
+
+// Convertit une adresse guest (GPA) en adresse hôte (HVA)
+void* guest_to_host(uint64_t guest_addr, uint8_t *mem, size_t ram_size) {
+    if (guest_addr >= ram_size) {
+        fprintf(stderr, "ERROR: Guest address 0x%lx out of bounds (RAM: %zu)\n", 
+                guest_addr, ram_size);
+        return NULL;
+    }
+    return mem + guest_addr;
+}
+
+void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size) {
+    if (!hypercall_buffer) {
+        fprintf(stderr, "ERROR: Hypercall buffer not initialized\n");
+        return;
+    }
+
+    switch (hc_id) {
+        case HC_READ_SECTOR_ID: {
+            hc_disk_t *params = (hc_disk_t *)hypercall_buffer;
+            uint32_t sector = params->sector;
+            uint64_t buffer_gpa = params->buffer_ptr;
+            
+            // Rebaser le pointeur guest vers host
+            void *buffer_hva = guest_to_host(buffer_gpa, mem, ram_size);
+            if (!buffer_hva) {
+                fprintf(stderr, "ERROR: Invalid buffer address for HC_READ_SECTOR\n");
+                return;
+            }
+            
+            // Lecture du secteur directement dans le buffer du guest
+            off_t offset = sector * 512;
+            if (offset + 512 > disk_size) {
+                fprintf(stderr, "ERROR: Sector %u out of bounds\n", sector);
+                memset(buffer_hva, 0, 512);
+                return;
+            }
+            
+            ssize_t bytes_read = pread(disk_fd, buffer_hva, 512, offset);
+            if (bytes_read != 512) {
+                fprintf(stderr, "WARNING: Read only %zd bytes from sector %u\n", 
+                        bytes_read, sector);
+            }
+            
+            printf("[HYPERCALL] READ_SECTOR: sector=%u, buffer=0x%lx\n", 
+                   sector, buffer_gpa);
+            break;
+        }
+        
+        case HC_TIMER_ID: {
+            hc_timer_t *params = (hc_timer_t *)hypercall_buffer;
+            usleep(params->usec);
+            printf("[HYPERCALL] TIMER: waited %u µs\n", params->usec);
+            break;
+        }
+        
+        case HC_SPRITE_DEF_ID: {
+            hc_sprite_def_t *params = (hc_sprite_def_t *)hypercall_buffer;
+            uint8_t id = params->id;
+            uint32_t w = params->width;
+            uint32_t h = params->height;
+            uint64_t data_gpa = params->data_ptr;
+            
+            void *data_hva = guest_to_host(data_gpa, mem, ram_size);
+            if (!data_hva) {
+                fprintf(stderr, "ERROR: Invalid sprite data pointer\n");
+                return;
+            }
+            
+            // TODO: Stocker le sprite pour l'affichage
+            printf("[HYPERCALL] SPRITE_DEF: id=%u, size=%ux%u\n", id, w, h);
+            if (id >= MAX_SPRITES) {
+                fprintf(stderr, "ERROR: Sprite ID %u out of bounds\n", id);
+                return;
+            }
+
+            // Si un sprite existe déjà à cet ID, on le détruit d'abord (nettoyage)
+            if (sprites[id].active && sprites[id].texture) {
+                gfx_sprite_destroy(sprites[id].texture);
+            }
+
+            // CRÉATION : Convertir les pixels du guest (data_hva) en texture SDL
+            // ctxt est la variable globale du contexte graphique
+            SDL_Texture *tex = gfx_sprite_create(ctxt, (uint8_t*)data_hva, w, h);
+            
+            if (tex) {
+                sprites[id].texture = tex;
+                sprites[id].width = w;
+                sprites[id].height = h;
+                sprites[id].visible = true; // Invisible par défaut ? À vérifier selon la consigne
+                sprites[id].active = true;
+                printf("[HYPERCALL] Sprite %u created\n", id);
+            }
+
+            break;
+        }
+        
+        case HC_SPRITE_VIS_ID: {
+            hc_sprite_vis_t *params = (hc_sprite_vis_t *)hypercall_buffer;
+            printf("[HYPERCALL] SPRITE_VIS: id=%u, visible=%u\n", 
+                   params->id, params->visible);
+            if (params->id < MAX_SPRITES && sprites[params->id].active) {
+                sprites[params->id].visible = params->visible;
+            }
+            break;
+        }
+        
+        case HC_SPRITE_POS_ID: {
+            hc_sprite_pos_t *params = (hc_sprite_pos_t *)hypercall_buffer;
+            printf("[HYPERCALL] SPRITE_POS: id=%u, pos=(%u, %u)\n", 
+                   params->id, params->x, params->y);
+            if (params->id < MAX_SPRITES && sprites[params->id].active) {
+                sprites[params->id].x = params->x;
+                sprites[params->id].y = params->y;
+            }
+            break;
+        }
+        
+        default:
+            fprintf(stderr, "ERROR: Unknown hypercall ID: %u\n", hc_id);
+            break;
+    }
+}
+
+void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_state){
+    state_t actual_state = ide_states[*disk_state];
+    
+    //printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
+    
+    if (actual_state.op == OP_WRITE_EQUAL) {
+        if (run->io.direction == KVM_EXIT_IO_OUT) {
+            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+            uint32_t value;
+
+            switch (run->io.size) {
+                case 1: value = *(uint8_t *)addr; break;
+                case 2: value = *(uint16_t *)addr; break;
+                case 4: value = *(uint32_t *)addr; break;
+                default:
+                    fprintf(stderr, "Unsupported size\n");
+                    value = 0;
+                    break;
+            }
+
+            if(value == actual_state.value){
+                (*disk_state)++;
+
+                if(actual_state.value == 0x20){
+                    read_sector(lba_bits);
+                    sector_data = (uint16_t*)sector_buffer;
+                    sector_offset = 0;
+                }
+            }
+        }
+    }
+    else if(actual_state.op == OP_WRITE){
+        if (run->io.direction == KVM_EXIT_IO_OUT) {
+            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+            uint32_t value;
+
+            switch (run->io.size) {
+                case 1: value = *(uint8_t *)addr; break;
+                case 2: value = *(uint16_t *)addr; break;
+                case 4: value = *(uint32_t *)addr; break;
+                default: value = 0; break;
+            }
+
+            if(actual_state.port == DISK_DATA_BASE_REG + 2){
+                sector_count = value;
+            }
+            else if (actual_state.port == DISK_DATA_BASE_REG + 3) {
+                lba_bits = (lba_bits & 0xFFFFFF00) | value;
+            } else if (actual_state.port == DISK_DATA_BASE_REG + 4) {
+                lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8);
+            } else if (actual_state.port == DISK_DATA_BASE_REG + 5) {
+                lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16);
+            } else if (actual_state.port == DISK_DATA_BASE_REG + 6) {
+                lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24);
+            }
+
+            (*disk_state)++;
+        }
+    }
+    else if (actual_state.op == OP_READ_INJECT) {
+        if (run->io.direction == KVM_EXIT_IO_IN) {
+            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
+
+            if(actual_state.port == DISK_DATA_BASE_REG){
+                uint16_t val = sector_data[sector_offset];
+                
+                *((uint16_t *)addr) = val;  
+                
+                sector_offset++;
+                if(sector_offset >= 256){
+                    (*disk_state)++;
+                }
+            }
+            else{
+                switch (run->io.size) {
+                    case 1: *addr = actual_state.value; break;
+                    case 2: *((uint16_t *)addr) = actual_state.value; break;
+                    case 4: *((uint32_t *)addr) = actual_state.value; break;
+                }
+                (*disk_state)++;
+            }
+        }
+    }
+
+    // Vérifier si c'est la fin de la lecture. Si oui, remettre la machine a états a 0
+    actual_state = ide_states[*disk_state];
+    if (actual_state.op == OP_EMUL_END) {
+        (*disk_state) = 0;
+    }
+}
+
+
+void *vCPU_thread(void *arg) {
+    thread_input_t *args = (thread_input_t *)arg;
+    struct kvm_run *run = args->run;
+    int vcpufd = args->vcpufd;
+    uint8_t *mem = args->mem;         
+    size_t ram_size = args->ram_size; 
+    bool done = false;
+    
+    while(!done){
+        // Runs the vCPU until encountering a VM_EXIT (blocking call)
+        if (ioctl(vcpufd, KVM_RUN, NULL) < 0)
+            err(1, "Error: KVM_RUN");
+        
+        switch (run->exit_reason) { // See struct kvm_run in "(6) Create a vCPU"
+            case KVM_EXIT_IO:
+                if (run->io.port == HYPERCALL_PORT && run->io.direction == KVM_EXIT_IO_OUT) {
+                    uint8_t *data = (uint8_t *)run + run->io.data_offset;
+                    uint16_t hc_id;
+                    
+                    if (run->io.size == 2) {
+                        hc_id = *(uint16_t *)data;
+                    } else if (run->io.size == 1) {
+                        hc_id = *(uint8_t *)data;
+                    } else {
+                        fprintf(stderr, "ERROR: Invalid hypercall size: %u\n", run->io.size);
+                        break;
+                    }
+                    
+                    hypercall_handler(hc_id, mem, ram_size);
+                    break;
+                }
+                // Port-Mapped I/O (PMIO)
+                if(run->io.port >= COM1_PORT && run->io.port <= COM1_PORT+5){
+                    // Serial port 
+                    serial_io_handler(run, &serial_state, &COM1_config_done);
+                }
+                if(run->io.port == GRAPHIC_DATA_BASE_REG || run->io.port == GRAPHIC_STATUS_REG || run->io.port == GRAPHIC_CMD_REG){
+                    // Affichage graphique
+                    graphic_io_handler(run, &graphic_state, &gfx_mode);
+                }
+                if(run->io.port >= DISK_DATA_BASE_REG && run->io.port <= DISK_STATUS_REG){
+                    disk_io_handler(run, disk_size, &disk_state);
+                }
+                break;
+
+            case KVM_EXIT_MMIO:
+                // Memory-Mapped I/O (MMIO)
+                break;
+
+            case KVM_EXIT_HLT:
+                //munmap(mem, ram_size);
+                done = true;
+                break;
+
+            case KVM_EXIT_SHUTDOWN:
+            case KVM_EXIT_FAIL_ENTRY:
+            case KVM_EXIT_INTERNAL_ERROR:
+            default:
+                fprintf(stderr, "KVM error or unexpected exit: %d\n", run->exit_reason);
+                done = true;
+                break;
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+    err(1, "Usage: %s <ram_size> <guest_path> <disk_image>", argv[0]);
+    }   
+
+    u_int ram_size = atoi(argv[1]);
+    char *guest_path = argv[2];
+    char *disk_path = argv[3];
+
+    // Check the KVM version
+    int kvmfd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    if (kvmfd < 0)
+        err(1, "Failed opening kvm device");
+
+    int version = ioctl(kvmfd, KVM_GET_API_VERSION, NULL);
+    if (version < 0)
+        err(1, "KVM_GET_API_VERSION failed");
+
+    if (version != KVM_API_VERSION)
+        errx(1, "Error: KVM_GET_API_VERSION %d, expected %d!", version, KVM_API_VERSION);
+
+    // Open the KVM file descriptor
+    int vmfd = ioctl(kvmfd, KVM_CREATE_VM, MACHINE_TYPE);
+    if (vmfd < 0)
+        err(1, "Error: KVM_CREATE_VM failed");
+
+    // Allocate the RAM memory
+    uint8_t *mem = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        err(1, "Error: failed allocating guest memory");
+
+    struct kvm_userspace_memory_region memreg = {
+        .slot = 0,
+        .guest_phys_addr = 0,
+        .memory_size = ram_size,
+        .userspace_addr = (uint64_t)mem,
+        .flags = 0
+    };
+
+    if (ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg) < 0)
+        err(1, "Error: KVM_SET_USER_MEMORY_REGION");
+
+    // Creating VCPU
+    int vcpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
+    if (vcpufd < 0)
+        err(1, "Error: KVM_CREATE_VCPU");
+
+    int vcpu_mmap_sz = ioctl(kvmfd, KVM_GET_VCPU_MMAP_SIZE, NULL);
+    if (vcpu_mmap_sz < 0)
+        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE");
+
+    if (vcpu_mmap_sz < sizeof(struct kvm_run))
+        err(1, "Error: KVM_GET_VCPU_MMAP_SIZE unexpectedly small");
+
+    struct kvm_run *run = mmap(NULL, vcpu_mmap_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpufd, 0);
+    if (run == MAP_FAILED)
+        err(1, "Error: Failed to mmap vCPU");
+
+    // Initialize vCPU registers
+    struct kvm_sregs sregs;
+    if (ioctl(vcpufd, KVM_GET_SREGS, &sregs) < 0)
+        err(1, "Error: KVM_GET_SREGS");
+
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    sregs.ds.base = 0;
+    sregs.ds.selector = 0;
+    sregs.es.base = 0;
+    sregs.es.selector = 0;
+    sregs.ss.base = 0;
+    sregs.ss.selector = 0;
+
+    if (ioctl(vcpufd, KVM_SET_SREGS, &sregs) < 0)
+        err(1, "Error: KVM_SET_SREGS");
+
+    // Instruction pointer
+    struct kvm_regs regs;
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = 0;
+    regs.rsp = ram_size;
+    regs.rflags = 0x2;
+
+    if (ioctl(vcpufd, KVM_SET_REGS, &regs) < 0)
+        err(1, "Error: KVM_SET_REGS");
+
+    // Load guest binary
+    int fd = open(guest_path, O_RDONLY);
+    if (fd < 0)
+        err(1, "Failed to open guest.bin");
+
+    read(fd, mem, ram_size);
+    close(fd);
+
+    hypercall_buffer_gpa = ram_size - 4096;
+    hypercall_buffer = mem + hypercall_buffer_gpa;
+    // On nettoie la zone pour être propre
+    memset(hypercall_buffer, 0, 4096);
+    printf("Hypervisor: Hypercall buffer mapped at GPA 0x%lx\n", hypercall_buffer_gpa);
+    // Allouer le framebuffer à la taille max supportée
+    size_t max_fb_size = compute_framebuffer_size(1920, 1080);
+    uint8_t* framebuffer = allocate_framebuffer(vmfd, max_fb_size);
+
+    // Thread for vCPU
+    pthread_t vCPU_th;
+    thread_input_t args = { 
+        .run = run, 
+        .vcpufd = vcpufd,
+        .mem = mem,           
+        .ram_size = ram_size  
+    };
+    if (pthread_create(&vCPU_th, NULL, vCPU_thread, &args) != 0)
+        err(1, "pthread_create");
+
+    // Chargement du disque IDE
+    disk_fd = open(disk_path, O_RDWR);
+    if (disk_fd < 0) {
+        err(1, "Failed to open disk image: %s", disk_path);
+    }
+
+    struct stat st;
+    if (fstat(disk_fd, &st) < 0) {
+        err(1, "Failed to stat disk image");
+    }
+    disk_size = st.st_size;
+
+    // Initialisation du buffer d'hypercall
+    hypercall_buffer_gpa = ram_size - 4096;  // 4KB avant la fin
+    hypercall_buffer = mem + hypercall_buffer_gpa;
+    printf("Hypercall buffer mapped at GPA: 0x%lx (HVA: %p)\n", hypercall_buffer_gpa, hypercall_buffer);
+
+    // Boucle de l'affichage graphique
+    bool done = false;
+    while (!done) {
+        if (gfx_keypressed() == SDLK_ESCAPE) {
+            printf("ESC key pressed: Leaving VM...\n");
+            done = true;
+        }
+
+        state_t actual_state = graphic_states[graphic_state];
+
+        if(actual_state.op == OP_EMUL_END){ 
+            if(!graphic_created){
+                // Vérifier que le mode a bien été validé
+                if (gfx_mode.width > 0 && gfx_mode.height > 0) {
+                    printf("Démarrage de l'affichage %dx%d@%dHz\n",
+                           gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
+                    ctxt = gfx_create("VM Display", gfx_mode.width, gfx_mode.height);
+                    graphic_created = true;
+                }
+            } else {
+                update_display_data(framebuffer, ctxt, gfx_mode, sprites);
+                unsigned int delay_us = 1000000 / gfx_mode.refresh_rate;
+                usleep(delay_us);
+            }
+        }
+    }
+
+    pthread_join(vCPU_th, NULL);
+    
+    if (ctxt) gfx_destroy(ctxt);
+    munmap(framebuffer, max_fb_size);
+    close(kvmfd);
+    return 0;
+}
+
+===== vmm/Makefile =====
+
+# Compilateur
+CC = gcc
+
+# Options de compilation
+CFLAGS = -Wall -Wextra -O2
+
+# Nom de l'exécutable
+TARGET = hypervisor
+
+# Fichiers sources et objets
+SRC = hypervisor.c serial_handler.c gfx.c graphic_handler.c
+OBJ = $(SRC:.c=.o)
+
+# Règle par défaut
+all: $(TARGET)
+
+# Construction de l'exécutable
+$(TARGET): $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lSDL2 -lSDL2_image
+
+# Compilation des .c en .o
+%.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@ 
+
+# Nettoyage
+clean:
+	rm -f $(OBJ) $(TARGET)
+
+# Pour éviter les conflits avec des fichiers du même nom
+.PHONY: all clean
+
+===== vmm/serial_handler.c =====
+
 #include <stdio.h>
 #include <linux/kvm.h>
 #include <fcntl.h>
@@ -1050,7 +2330,40 @@ void serial_io_handler(const struct kvm_run *run,int *state, bool* COM1_config_d
     (*state)++;
     return;
 }
-=== ./vmm/state_machine.h ===
+
+===== vmm/serial_handler.h =====
+
+#ifndef SERIAL_HANDLER_H
+#define SERIAL_HANDLER_H
+
+#include "state_machine.h"
+#include <linux/kvm.h>
+
+#define COM1_PORT 0x3F8  // Adresse I/O de COM1
+
+// MACHINE A ETATS POUR LE PORT SERIE 
+static const state_t serial_states[] = {
+    { OP_WRITE_EQUAL,  COM1_PORT + 1, 0x00, 1, NULL },  // Disable all interrupts
+    { OP_WRITE_EQUAL,  COM1_PORT + 3, 0x80, 1, NULL },  // Enable DLAB (set baud rate divisor)
+    { OP_WRITE_EQUAL,  COM1_PORT + 0, 0x03, 1, NULL },  // Divisor low byte (38400 baud)
+    { OP_WRITE_EQUAL,  COM1_PORT + 1, 0x00, 1, NULL },  // Divisor high byte
+    { OP_WRITE_EQUAL,  COM1_PORT + 3, 0x03, 1, NULL },  // 8 bits, no parity, one stop bit
+    { OP_WRITE_EQUAL,  COM1_PORT + 2, 0xC7, 1, NULL },  // Enable FIFO, clear, 14-byte threshold
+    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x0B, 1, NULL },  // IRQs enabled, RTS/DSR set
+    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x1E, 1, NULL },  // Loopback mode
+    { OP_WRITE_EQUAL,  COM1_PORT + 0, 0xAE, 1, NULL },  // Send test byte
+    { OP_READ_INJECT,  COM1_PORT + 0, 0xAE, 1, NULL },  // Expect same byte back (loopback test)
+    { OP_WRITE_EQUAL,  COM1_PORT + 4, 0x0F, 1, NULL },  // Exit loopback, enable normal operation
+    { OP_EMUL_END,     0, 0, 0, NULL }                  // End of emulation
+};
+
+void serial_io_handler(const struct kvm_run *run,int *state, bool *COM1_config_done);
+
+#endif 
+
+
+===== vmm/state_machine.h =====
+
 #ifndef STATE_MACHINE_H
 #define STATE_MACHINE_H
 
@@ -1072,4 +2385,3 @@ typedef struct state_t {
 } state_t;
 
 #endif 
-

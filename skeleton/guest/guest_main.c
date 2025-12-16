@@ -5,6 +5,70 @@
 #include "com1.h"
 #include "gpu.h"
 
+// Port PMIO pour déclencher l'hypercall (DOIT correspondre à votre VMM)
+#define HYPERCALL_PORT 0x500
+
+// Numéros des fonctions (Hypercall IDs)
+#define HC_PRINT_ID        1
+#define HC_READ_SECTOR_ID  2
+#define HC_TIMER_ID        3
+#define HC_SPRITE_DEF_ID   4
+#define HC_SPRITE_VIS_ID   5
+#define HC_SPRITE_POS_ID   6
+
+// Buffer partagé : on le déclare aligné pour faciliter le mapping côté VMM
+// (Le VMM devra connaître l'adresse physique de ce buffer)
+static uint8_t hc_buffer[4096] __attribute__((aligned(4096)));
+static uint8_t disk_buffer[512] __attribute__((aligned(512)));  
+
+// Structures des paramètres (PACKED pour compatibilité binaire)
+typedef struct {
+    uint32_t sector;
+    uint64_t buffer_ptr; // Pointeur vers le buffer de destination (Guest Physical Address)
+} __attribute__((packed)) hc_disk_t;
+
+typedef struct {
+    uint32_t usec;
+} __attribute__((packed)) hc_timer_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t width;
+    uint32_t height;
+    uint64_t data_ptr; // Pointeur vers les pixels
+} __attribute__((packed)) hc_sprite_def_t;
+
+typedef struct {
+    uint8_t id;
+    uint8_t visible;
+} __attribute__((packed)) hc_sprite_vis_t;
+
+typedef struct {
+    uint8_t id;
+    uint32_t x;
+    uint32_t y;
+} __attribute__((packed)) hc_sprite_pos_t;
+
+// Fonction générique pour déclencher l'hypercall
+void hypercall(uint16_t id, void* params, uint32_t size) {
+    // 1. Copie des paramètres dans le buffer partagé
+    if (params && size > 0) {
+        uint8_t* p = (uint8_t*)params;
+        for(uint32_t i=0; i<size; i++) {
+            hc_buffer[i] = p[i];
+        }
+    }
+    
+    // 2. Déclenchement via PMIO (écriture du numéro de fonction)
+    // Le VMM intercepte cette écriture, lit hc_buffer, et exécute l'action
+    outw(HYPERCALL_PORT, id);
+}
+
+typedef struct {
+    uint8_t val;
+    uint64_t ptr;  // a pointer
+} __attribute__((packed)) params_t;
+
 void print(char* string){
     for (const char *p = string; *p != '\0'; p++){
         write_serial(*p);   
@@ -133,8 +197,75 @@ void draw_image_from_disk(int width, int height) {
     print("\nImage chargee avec succes !\n");
 }
 
+// PARAVIRTUALISATION
+void read_sector_paravirt(uint32_t sector, void* buffer) {
+    hc_disk_t params;
+    params.sector = sector;
+    // Cast direct vers uint32_t (on est en 32-bit dans le guest)
+    params.buffer_ptr = (uint32_t)buffer;
+    
+    hypercall(HC_READ_SECTOR_ID, &params, sizeof(params));
+    
+    // Si buffer != disk_buffer, copier les données
+    if (buffer != disk_buffer) {
+        for (int i = 0; i < 512; i++) {
+            ((uint8_t*)buffer)[i] = disk_buffer[i];
+        }
+    }
+}
 
-void guest_main() {
+// Version optimisée de draw_image_from_disk
+void draw_image_paravirt(int width, int height) {
+    static uint8_t sector_buffer[512] __attribute__((aligned(512)));
+    uint8_t *data = sector_buffer;
+    
+    print("Chargement image (Hypercall)...\n");
+    
+    int current_sector = 0;
+    int buffer_index = 512;
+    
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            if (buffer_index >= 512) {
+                // DÉBOGAGE : afficher l'adresse du buffer
+                uint32_t buf_addr = (uint32_t)sector_buffer;
+                
+                read_sector_paravirt(current_sector, sector_buffer);
+                current_sector++;
+                buffer_index = 0;
+            }
+            
+            uint8_t b = data[buffer_index++];
+            uint8_t g = data[buffer_index++];
+            uint8_t r = data[buffer_index++];
+            uint32_t color = (r << 16) | (g << 8) | b;
+            gpu_putpixel(x, y, color);
+        }
+    }
+}
+
+
+void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels) {
+    hc_sprite_def_t params = {
+        .id = id,
+        .width = w,
+        .height = h,
+        .data_ptr = (uint64_t)pixels
+    };
+    hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
+}
+
+void move_sprite(uint8_t id, uint32_t x, uint32_t y) {
+    hc_sprite_pos_t params = { .id = id, .x = x, .y = y };
+    hypercall(HC_SPRITE_POS_ID, &params, sizeof(params));
+}
+
+void show_sprite(uint8_t id, uint8_t visible) {
+    hc_sprite_vis_t params = { .id = id, .visible = visible };
+    hypercall(HC_SPRITE_VIS_ID, &params, sizeof(params));
+}
+
+void guest_main_old() {
     idt_init();  // Initialize interrupt subsystem
     sti();       // Enable hardware interrupts
 
@@ -149,5 +280,33 @@ void guest_main() {
     draw_image_from_disk(500, 500);
 
     uint32_t color = gpu_getpixel(10, 20);
+    halt();
+}
+
+void guest_main() {
+    idt_init();
+    sti();
+    init_serial();
+    print("Demarrage Guest Paravirtualise\n");
+
+    // Initialisation GPU (inchangé pour l'instant sauf si vous paravirtualisez aussi le GPU)
+    gpu_init_mode(1920, 1080, 60);
+
+    // --- TEST DISQUE PARAVIRTUALISÉ ---
+    // Plus besoin de activate_disk() ou de polling BSY
+    draw_image_paravirt(500, 500);
+    //draw_image_from_disk(500, 500);
+
+    /*
+    // --- TEST SPRITES (Exemple) ---
+    // Création d'un sprite carré rouge de 32x32
+    static uint32_t sprite_data[32*32];
+    for(int i=0; i<32*32; i++) sprite_data[i] = 0xFF0000;
+    
+    setup_sprite(0, 32, 32, sprite_data);
+    move_sprite(0, 100, 100);
+    show_sprite(0, 1); // Rendre visible
+    */
+
     halt();
 }

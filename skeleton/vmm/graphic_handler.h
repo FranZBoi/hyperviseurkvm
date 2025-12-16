@@ -16,6 +16,18 @@
 // Framebuffer register
 #define FRAMEBUFFER_PHYS_ADDR 0xE0000000
 
+#define MAX_SPRITES 256
+
+typedef struct {
+    SDL_Texture *texture; // La texture SDL créée à partir des pixels du guest
+    uint32_t width;
+    uint32_t height;
+    uint32_t x;
+    uint32_t y;
+    bool visible;
+    bool active; // Pour savoir si ce slot est utilisé
+} sprite_t;
+
 static const state_t graphic_states[] = {
     // Machine à états pour la config graphique
     { OP_WRITE_EQUAL,  GRAPHIC_CMD_REG,        0x00, 1, NULL },         // Activer l'affichage graphique
@@ -50,6 +62,6 @@ bool is_mode_supported(uint16_t width, uint16_t height, uint16_t refresh);
 void graphic_io_handler(struct kvm_run *run, volatile int* graphic_state, gfx_mode_t* gfx_mode);
 size_t compute_framebuffer_size(uint32_t width, uint32_t height);
 uint8_t* allocate_framebuffer(int vmfd, size_t size);
-void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode);
+void update_display_data(uint8_t *fb, gfx_context_t *ctxt, gfx_mode_t gfx_mode, sprite_t* sprites);
 
 #endif 
