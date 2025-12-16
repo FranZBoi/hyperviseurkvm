@@ -55,6 +55,31 @@ typedef struct {
 // Tableau global de sprites
 sprite_t sprites[MAX_SPRITES];
 
+extern gfx_context_t *ctxt;
+
+static uint8_t *pending_pixels[MAX_SPRITES] = {0};
+static uint32_t pending_w[MAX_SPRITES] = {0};
+static uint32_t pending_h[MAX_SPRITES] = {0};
+
+static void process_pending_sprites(void)
+{
+    if (!ctxt) return;
+
+    for (int i = 0; i < MAX_SPRITES; i++) {
+        if (pending_pixels[i] && sprites[i].active && sprites[i].texture == NULL) {
+            SDL_Texture *tex = gfx_sprite_create(ctxt, pending_pixels[i], pending_w[i], pending_h[i]);
+            if (tex) {
+                sprites[i].texture = tex;
+                sprites[i].width = pending_w[i];
+                sprites[i].height = pending_h[i];
+            }
+            free(pending_pixels[i]);
+            pending_pixels[i] = NULL;
+        }
+    }
+}
+
+
 // Structures pour les paramètres (DOIVENT être identiques au guest)
 typedef struct {
     uint32_t sector;
@@ -164,47 +189,32 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
         return;
     }
 
-    // Return value stored at end of the shared page
     uint64_t *hc_ret = (uint64_t *)(hypercall_buffer + HYPERCALL_RET_OFFSET);
-    *hc_ret = (uint64_t)-1; // default = error
+    *hc_ret = (uint64_t)-1;
 
     switch (hc_id) {
+
         case HC_READ_SECTOR_ID: {
             hc_disk_t *params = (hc_disk_t *)hypercall_buffer;
             uint32_t sector = params->sector;
             uint64_t buffer_gpa = params->buffer_ptr;
 
             void *buffer_hva = guest_to_host(buffer_gpa, mem, ram_size);
-            if (!buffer_hva) {
-                fprintf(stderr, "ERROR: Invalid buffer address for HC_READ_SECTOR\n");
-                *hc_ret = (uint64_t)-2;
-                return;
-            }
+            if (!buffer_hva) { *hc_ret = (uint64_t)-2; return; }
 
-            if (pv_diskfd < 0) {
-                fprintf(stderr, "ERROR: PV disk not opened\n");
-                *hc_ret = (uint64_t)-3;
-                return;
-            }
+            if (pv_diskfd < 0) { *hc_ret = (uint64_t)-3; return; }
 
             off_t offset = (off_t)sector * 512;
             if ((size_t)(offset + 512) > pv_disksize) {
-                fprintf(stderr, "ERROR: PV sector %u out of bounds (pv_disksize=%zu)\n", sector, pv_disksize);
                 memset(buffer_hva, 0, 512);
                 *hc_ret = (uint64_t)-4;
                 return;
             }
 
             ssize_t bytes_read = pread(pv_diskfd, buffer_hva, 512, offset);
-            if (bytes_read != 512) {
-                fprintf(stderr, "WARNING: PV read only %zd bytes from sector %u\n", bytes_read, sector);
-                *hc_ret = (uint64_t)-5;
-                return;
-            }
+            if (bytes_read != 512) { *hc_ret = (uint64_t)-5; return; }
 
-            // success
             *hc_ret = 0;
-            // printf("[HYPERCALL] READ_SECTOR: sector=%u, buffer=0x%lx\n", sector, buffer_gpa);
             break;
         }
 
@@ -217,50 +227,56 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
 
         case HC_SPRITE_DEF_ID: {
             hc_sprite_def_t *params = (hc_sprite_def_t *)hypercall_buffer;
-            uint8_t id = params->id;
-            uint32_t w = params->width;
-            uint32_t h = params->height;
+            uint8_t  id = params->id;
+            uint32_t w  = params->width;
+            uint32_t h  = params->height;
             uint64_t data_gpa = params->data_ptr;
 
-            if (id >= MAX_SPRITES) {
-                fprintf(stderr, "ERROR: Sprite ID %u out of bounds\n", id);
-                *hc_ret = (uint64_t)-20;
-                return;
-            }
-
-            if (!ctxt) {
-                // Le contexte SDL n'est créé qu'après la config GPU côté guest
-                fprintf(stderr, "ERROR: gfx context not ready yet (ctxt==NULL)\n");
-                *hc_ret = (uint64_t)-21;
-                return;
-            }
+            if (id >= MAX_SPRITES) { *hc_ret = (uint64_t)-20; return; }
+            if (w == 0 || h == 0)  { *hc_ret = (uint64_t)-21; return; }
 
             void *data_hva = guest_to_host(data_gpa, mem, ram_size);
-            if (!data_hva) {
-                fprintf(stderr, "ERROR: Invalid sprite data pointer\n");
-                *hc_ret = (uint64_t)-22;
-                return;
-            }
+            if (!data_hva) { *hc_ret = (uint64_t)-22; return; }
 
+            // reset previous content
             if (sprites[id].active && sprites[id].texture) {
                 gfx_sprite_destroy(sprites[id].texture);
                 sprites[id].texture = NULL;
             }
-
-            SDL_Texture *tex = gfx_sprite_create(ctxt, (uint8_t*)data_hva, w, h);
-            if (!tex) {
-                fprintf(stderr, "ERROR: gfx_sprite_create failed\n");
-                *hc_ret = (uint64_t)-23;
-                return;
+            if (pending_pixels[id]) {
+                free(pending_pixels[id]);
+                pending_pixels[id] = NULL;
             }
 
-            sprites[id].texture = tex;
-            sprites[id].width = w;
-            sprites[id].height = h;
+            // copy pixels from guest into host buffer (RGBA8888 = 4 bytes/pixel in your pipeline)
+            size_t nbytes = (size_t)w * (size_t)h * 4u;
+            pending_pixels[id] = (uint8_t*)malloc(nbytes);
+            if (!pending_pixels[id]) { *hc_ret = (uint64_t)-23; return; }
+
+            memcpy(pending_pixels[id], data_hva, nbytes);
+            pending_w[id] = w;
+            pending_h[id] = h;
+
+            // mark sprite slot active (texture may be created later)
+            sprites[id].active = true;
+            sprites[id].visible = false;
             sprites[id].x = 0;
             sprites[id].y = 0;
-            sprites[id].visible = false; // visibilité contrôlée par HC_SPRITE_VIS_ID
-            sprites[id].active = true;
+
+            // If ctxt already exists, create texture immediately; else it will be created in process_pending_sprites()
+            if (ctxt) {
+                SDL_Texture *tex = gfx_sprite_create(ctxt, pending_pixels[id], w, h);
+                if (tex) {
+                    sprites[id].texture = tex;
+                    sprites[id].width = w;
+                    sprites[id].height = h;
+                    free(pending_pixels[id]);
+                    pending_pixels[id] = NULL;
+                } else {
+                    *hc_ret = (uint64_t)-24;
+                    return;
+                }
+            }
 
             *hc_ret = 0;
             break;
@@ -268,12 +284,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
 
         case HC_SPRITE_VIS_ID: {
             hc_sprite_vis_t *params = (hc_sprite_vis_t *)hypercall_buffer;
-
-            if (params->id >= MAX_SPRITES || !sprites[params->id].active) {
-                *hc_ret = (uint64_t)-30;
-                return;
-            }
-
+            if (params->id >= MAX_SPRITES || !sprites[params->id].active) { *hc_ret = (uint64_t)-30; return; }
             sprites[params->id].visible = (params->visible != 0);
             *hc_ret = 0;
             break;
@@ -281,12 +292,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
 
         case HC_SPRITE_POS_ID: {
             hc_sprite_pos_t *params = (hc_sprite_pos_t *)hypercall_buffer;
-
-            if (params->id >= MAX_SPRITES || !sprites[params->id].active) {
-                *hc_ret = (uint64_t)-40;
-                return;
-            }
-
+            if (params->id >= MAX_SPRITES || !sprites[params->id].active) { *hc_ret = (uint64_t)-40; return; }
             sprites[params->id].x = params->x;
             sprites[params->id].y = params->y;
             *hc_ret = 0;
@@ -294,11 +300,11 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
         }
 
         default:
-            fprintf(stderr, "ERROR: Unknown hypercall ID: %u\n", hc_id);
             *hc_ret = (uint64_t)-100;
             break;
     }
 }
+
 
 
 void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_state){
@@ -606,9 +612,11 @@ int main(int argc, char **argv)
                     printf("Démarrage de l'affichage %dx%d@%dHz\n",
                            gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
                     ctxt = gfx_create("VM Display", gfx_mode.width, gfx_mode.height);
+                    process_pending_sprites();
                     graphic_created = true;
                 }
             } else {
+                process_pending_sprites();
                 update_display_data(framebuffer, ctxt, gfx_mode, sprites);
                 unsigned int delay_us = 1000000 / gfx_mode.refresh_rate;
                 usleep(delay_us);

@@ -121,19 +121,6 @@ void draw_diagonal_gradient(uint32_t width, uint32_t height) {
     }
 }
 
-/* FORMATS SUPPORTÉS:
-
-640, 400, 60
-640, 480, 60
-800, 600, 60
-800, 600, 75
-1024, 768, 60
-1024, 768, 75
-1280, 800, 60
-1600, 1200, 60
-1920, 1080, 60
-*/
-
 // Status register on the secondary bus (read-only)
 #define DISK_STATUS_REG 0x177
 // Command register on the secondary bus (write-only)
@@ -270,6 +257,10 @@ void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels)
     (void)hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
 }
 
+void move_sprite(uint8_t id, uint32_t x, uint32_t y) {
+    hc_sprite_pos_t params = { .id = id, .x = x, .y = y };
+    hypercall(HC_SPRITE_POS_ID, &params, sizeof(params));
+}
 
 void show_sprite(uint8_t id, uint8_t visible)
 {
@@ -295,6 +286,165 @@ void guest_main_old() {
     halt();
 }
 
+typedef struct __attribute__((packed)) {
+    uint8_t b, g, r, a;   // IMPORTANT: même layout que pixel_t côté VMM (b,g,r,a)
+} pixel_t;
+
+void demo_bouncing_sprite(void)
+{
+    // Constantes compile-time (pas de VLA)
+    enum { SPR_COUNT = 8 };
+    enum { SPR_W = 10, SPR_H = 10 };
+
+    const uint32_t screen_w = 1920;
+    const uint32_t screen_h = 1080;
+
+    // Pixels RGBA (b,g,r,a) comme pixel_t côté VMM
+    static pixel_t spr_pixels[SPR_COUNT][SPR_W * SPR_H];
+
+    // 8 couleurs différentes (b,g,r,a)
+    static const pixel_t colors[SPR_COUNT] = {
+        { .b = 0,   .g = 0,   .r = 255, .a = 255 }, // rouge
+        { .b = 0,   .g = 255, .r = 0,   .a = 255 }, // vert
+        { .b = 255, .g = 0,   .r = 0,   .a = 255 }, // bleu
+        { .b = 0,   .g = 255, .r = 255, .a = 255 }, // jaune (R+G)
+        { .b = 255, .g = 255, .r = 0,   .a = 255 }, // cyan (G+B)
+        { .b = 255, .g = 0,   .r = 255, .a = 255 }, // magenta (R+B)
+        { .b = 255, .g = 255, .r = 255, .a = 255 }, // blanc
+        { .b = 0,   .g = 128, .r = 255, .a = 255 }, // orange-ish
+    };
+
+    // Etat (positions/vitesses) pour 8 sprites
+    int32_t x[SPR_COUNT]  = { 0,  300,  600,  900, 1200, 1500,  200, 1600 };
+    int32_t y[SPR_COUNT]  = { 0,  200,  400,  600,  800,  100,  900,  500 };
+    int32_t vx[SPR_COUNT] = { 2,   3,   -2,   4,   -3,    5,   -4,    2 };
+    int32_t vy[SPR_COUNT] = { 3,  -2,    4,  -3,    2,   -4,    5,   -5 };
+
+    const int32_t max_x = (int32_t)screen_w - (int32_t)SPR_W;
+    const int32_t max_y = (int32_t)screen_h - (int32_t)SPR_H;
+
+    // Définir + afficher les 8 sprites
+    for (uint32_t id = 0; id < SPR_COUNT; id++) {
+        for (int i = 0; i < (SPR_W * SPR_H); i++) {
+            spr_pixels[id][i] = colors[id];
+        }
+
+        setup_sprite((uint8_t)id, SPR_W, SPR_H, (uint32_t*)spr_pixels[id]);
+        move_sprite((uint8_t)id, (uint32_t)x[id], (uint32_t)y[id]);
+        show_sprite((uint8_t)id, 1);
+    }
+
+    // Animation
+    while (1) {
+        for (uint32_t id = 0; id < SPR_COUNT; id++) {
+            x[id] += vx[id];
+            y[id] += vy[id];
+
+            if (x[id] <= 0)     { x[id] = 0;     vx[id] = -vx[id]; }
+            if (x[id] >= max_x) { x[id] = max_x; vx[id] = -vx[id]; }
+            if (y[id] <= 0)     { y[id] = 0;     vy[id] = -vy[id]; }
+            if (y[id] >= max_y) { y[id] = max_y; vy[id] = -vy[id]; }
+
+            move_sprite((uint8_t)id, (uint32_t)x[id], (uint32_t)y[id]);
+        }
+
+        hc_timer_t t = { .usec = 16666 }; // ~60 fps
+        (void)hypercall(HC_TIMER_ID, &t, sizeof(t));
+    }
+}
+
+static void load_rgb24_image_to_pixels_paravirt(uint32_t width, uint32_t height, pixel_t *out)
+{
+    static uint8_t sector_buffer[512] __attribute__((aligned(512)));
+
+    uint32_t current_sector = 0;
+    uint32_t buffer_index = 512; // force first read
+
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+
+            uint8_t rgb[3];
+
+            for (int k = 0; k < 3; k++) {
+                if (buffer_index >= 512) {
+                    read_sector_paravirt(current_sector, sector_buffer);
+                    current_sector++;
+                    buffer_index = 0;
+                }
+                rgb[k] = sector_buffer[buffer_index++];
+            }
+
+            // disque: rgb[0]=R, rgb[1]=G, rgb[2]=B
+            // sprite: pixel_t {r,g,b,a}
+            uint32_t idx = y * width + x;
+            out[idx].r = rgb[2];
+            out[idx].g = rgb[1];
+            out[idx].b = rgb[0];
+            out[idx].a = 255;
+        }
+    }
+}
+
+void demo_bouncing_images_4x(void)
+{
+    enum { IMG_W = 500, IMG_H = 500 };
+    enum { SPR_COUNT = 4 };
+
+    const uint32_t screen_w = 1920;
+    const uint32_t screen_h = 1080;
+
+    // Une seule copie de l'image en RAM guest (1MB environ)
+    static pixel_t img_pixels[IMG_W * IMG_H];
+
+    // Charger l'image depuis le disque PV (même source que draw_image_paravirt)
+    load_rgb24_image_to_pixels_paravirt(IMG_W, IMG_H, img_pixels);
+
+    // 4 sprites différents, mais même data_ptr (le VMM copiera dans sa texture)
+    int32_t x[SPR_COUNT]  = { 0, (int32_t)(screen_w - IMG_W), 0, (int32_t)(screen_w - IMG_W) };
+    int32_t y[SPR_COUNT]  = { 0, 0, (int32_t)(screen_h - IMG_H), (int32_t)(screen_h - IMG_H) };
+    int32_t vx[SPR_COUNT] = { 2, -3,  4, -2 };
+    int32_t vy[SPR_COUNT] = { 3,  2, -3, -4 };
+
+    const int32_t max_x = (int32_t)screen_w - (int32_t)IMG_W;
+    const int32_t max_y = (int32_t)screen_h - (int32_t)IMG_H;
+
+    for (uint32_t id = 0; id < SPR_COUNT; id++) {
+        setup_sprite((uint8_t)id, IMG_W, IMG_H, (uint32_t*)img_pixels);
+        move_sprite((uint8_t)id, (uint32_t)x[id], (uint32_t)y[id]);
+        show_sprite((uint8_t)id, 1);
+    }
+
+    while (1) {
+        for (uint32_t id = 0; id < SPR_COUNT; id++) {
+            x[id] += vx[id];
+            y[id] += vy[id];
+
+            if (x[id] <= 0)     { x[id] = 0;     vx[id] = -vx[id]; }
+            if (x[id] >= max_x) { x[id] = max_x; vx[id] = -vx[id]; }
+            if (y[id] <= 0)     { y[id] = 0;     vy[id] = -vy[id]; }
+            if (y[id] >= max_y) { y[id] = max_y; vy[id] = -vy[id]; }
+
+            move_sprite((uint8_t)id, (uint32_t)x[id], (uint32_t)y[id]);
+        }
+
+        hc_timer_t t = { .usec = 16666 };
+        (void)hypercall(HC_TIMER_ID, &t, sizeof(t));
+    }
+}
+
+/* FORMATS SUPPORTÉS:
+
+640, 400, 60
+640, 480, 60
+800, 600, 60
+800, 600, 75
+1024, 768, 60
+1024, 768, 75
+1280, 800, 60
+1600, 1200, 60
+1920, 1080, 60
+*/
+
 void guest_main() {
     idt_init();
     sti();
@@ -308,6 +458,10 @@ void guest_main() {
     // Plus besoin de activate_disk() ou de polling BSY
     draw_image_paravirt(500, 500);
     //draw_image_from_disk(500, 500);
+
+    demo_bouncing_images_4x();
+
+    //demo_bouncing_sprite();
 
     /*
     // --- TEST SPRITES (Exemple) ---
