@@ -16,10 +16,18 @@
 #define HC_SPRITE_VIS_ID   5
 #define HC_SPRITE_POS_ID   6
 
-// Buffer partagé : on le déclare aligné pour faciliter le mapping côté VMM
-// (Le VMM devra connaître l'adresse physique de ce buffer)
-static uint8_t hc_buffer[4096] __attribute__((aligned(4096)));
-static uint8_t disk_buffer[512] __attribute__((aligned(512)));  
+#define HYPERCALL_BUFSIZE      4096
+#define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)
+
+#ifndef GUEST_RAM_SIZE
+#define GUEST_RAM_SIZE 16777216u  // doit matcher le Makefile (RAMSIZE)
+#endif
+
+#define HYPERCALL_BUF_GPA (GUEST_RAM_SIZE - 4096u)
+
+static volatile uint8_t  * const hc_buffer = (volatile uint8_t*)HYPERCALL_BUF_GPA;
+static volatile uint64_t * const hc_ret    = (volatile uint64_t*)(HYPERCALL_BUF_GPA + HYPERCALL_RET_OFFSET);
+
 
 // Structures des paramètres (PACKED pour compatibilité binaire)
 typedef struct {
@@ -50,19 +58,24 @@ typedef struct {
 } __attribute__((packed)) hc_sprite_pos_t;
 
 // Fonction générique pour déclencher l'hypercall
-void hypercall(uint16_t id, void* params, uint32_t size) {
-    // 1. Copie des paramètres dans le buffer partagé
+static inline void compiler_barrier(void) { asm volatile("" ::: "memory"); }
+
+uint64_t hypercall(uint16_t id, void* params, uint32_t size)
+{
     if (params && size > 0) {
         uint8_t* p = (uint8_t*)params;
-        for(uint32_t i=0; i<size; i++) {
+        for (uint32_t i = 0; i < size; i++) {
             hc_buffer[i] = p[i];
         }
     }
-    
-    // 2. Déclenchement via PMIO (écriture du numéro de fonction)
-    // Le VMM intercepte cette écriture, lit hc_buffer, et exécute l'action
+
+    compiler_barrier();
     outw(HYPERCALL_PORT, id);
+    compiler_barrier();
+
+    return *hc_ret; // 0 = OK, !=0 = erreur
 }
+
 
 typedef struct {
     uint8_t val;
@@ -198,71 +211,70 @@ void draw_image_from_disk(int width, int height) {
 }
 
 // PARAVIRTUALISATION
-void read_sector_paravirt(uint32_t sector, void* buffer) {
+void read_sector_paravirt(uint32_t sector, void* buffer)
+{
     hc_disk_t params;
     params.sector = sector;
-    // Cast direct vers uint32_t (on est en 32-bit dans le guest)
-    params.buffer_ptr = (uint32_t)buffer;
-    
-    hypercall(HC_READ_SECTOR_ID, &params, sizeof(params));
-    
-    // Si buffer != disk_buffer, copier les données
-    if (buffer != disk_buffer) {
-        for (int i = 0; i < 512; i++) {
-            ((uint8_t*)buffer)[i] = disk_buffer[i];
-        }
+    params.buffer_ptr = (uint64_t)(uintptr_t)buffer;
+
+    uint64_t ret = hypercall(HC_READ_SECTOR_ID, &params, sizeof(params));
+    if (ret != 0) {
+        print("HC_READ_SECTOR failed\n");
     }
 }
 
+
 // Version optimisée de draw_image_from_disk
-void draw_image_paravirt(int width, int height) {
+void draw_image_paravirt(int width, int height)
+{
     static uint8_t sector_buffer[512] __attribute__((aligned(512)));
     uint8_t *data = sector_buffer;
-    
+
     print("Chargement image (Hypercall)...\n");
-    
+
     int current_sector = 0;
-    int buffer_index = 512;
-    
+    int buffer_index = 512; // force first read
+
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
-            if (buffer_index >= 512) {
-                // DÉBOGAGE : afficher l'adresse du buffer
-                uint32_t buf_addr = (uint32_t)sector_buffer;
-                
-                read_sector_paravirt(current_sector, sector_buffer);
-                current_sector++;
-                buffer_index = 0;
+
+            // Lire 3 octets (R,G,B) en gérant le passage de secteur
+            uint8_t rgb[3];
+
+            for (int k = 0; k < 3; k++) {
+                if (buffer_index >= 512) {
+                    read_sector_paravirt(current_sector, sector_buffer);
+                    current_sector++;
+                    buffer_index = 0;
+                }
+                rgb[k] = data[buffer_index++];
             }
-            
-            uint8_t b = data[buffer_index++];
-            uint8_t g = data[buffer_index++];
-            uint8_t r = data[buffer_index++];
-            uint32_t color = (r << 16) | (g << 8) | b;
+
+            // Même convention que draw_image_from_disk(): rgb[0]=R, rgb[1]=G, rgb[2]=B
+            uint32_t color = ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
             gpu_putpixel(x, y, color);
         }
     }
 }
 
 
-void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels) {
+
+void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels)
+{
     hc_sprite_def_t params = {
         .id = id,
         .width = w,
         .height = h,
-        .data_ptr = (uint64_t)pixels
+        .data_ptr = (uint64_t)(uintptr_t)pixels
     };
-    hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
+    (void)hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
 }
 
-void move_sprite(uint8_t id, uint32_t x, uint32_t y) {
-    hc_sprite_pos_t params = { .id = id, .x = x, .y = y };
-    hypercall(HC_SPRITE_POS_ID, &params, sizeof(params));
-}
 
-void show_sprite(uint8_t id, uint8_t visible) {
+void show_sprite(uint8_t id, uint8_t visible)
+{
     hc_sprite_vis_t params = { .id = id, .visible = visible };
-    hypercall(HC_SPRITE_VIS_ID, &params, sizeof(params));
+    (void)hypercall(HC_SPRITE_VIS_ID, &params, sizeof(params));
 }
 
 void guest_main_old() {

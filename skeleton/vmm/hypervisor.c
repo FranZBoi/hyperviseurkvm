@@ -29,6 +29,14 @@
 // Hypercalls
 #define HYPERCALL_PORT 0x500
 
+// Hypercall shared buffer layout
+#define HYPERCALL_BUFSIZE      4096
+#define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   // uint64_t return value at end
+
+// Paravirtualized disk (2nd disk)
+static int pv_diskfd = -1;
+static size_t pv_disksize = 0;
+
 typedef struct {
     uint8_t val;
     uint64_t ptr;  // a pointer
@@ -149,118 +157,149 @@ void* guest_to_host(uint64_t guest_addr, uint8_t *mem, size_t ram_size) {
     return mem + guest_addr;
 }
 
-void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size) {
+void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
+{
     if (!hypercall_buffer) {
         fprintf(stderr, "ERROR: Hypercall buffer not initialized\n");
         return;
     }
+
+    // Return value stored at end of the shared page
+    uint64_t *hc_ret = (uint64_t *)(hypercall_buffer + HYPERCALL_RET_OFFSET);
+    *hc_ret = (uint64_t)-1; // default = error
 
     switch (hc_id) {
         case HC_READ_SECTOR_ID: {
             hc_disk_t *params = (hc_disk_t *)hypercall_buffer;
             uint32_t sector = params->sector;
             uint64_t buffer_gpa = params->buffer_ptr;
-            
-            // Rebaser le pointeur guest vers host
+
             void *buffer_hva = guest_to_host(buffer_gpa, mem, ram_size);
             if (!buffer_hva) {
                 fprintf(stderr, "ERROR: Invalid buffer address for HC_READ_SECTOR\n");
+                *hc_ret = (uint64_t)-2;
                 return;
             }
-            
-            // Lecture du secteur directement dans le buffer du guest
-            off_t offset = sector * 512;
-            if (offset + 512 > disk_size) {
-                fprintf(stderr, "ERROR: Sector %u out of bounds\n", sector);
+
+            if (pv_diskfd < 0) {
+                fprintf(stderr, "ERROR: PV disk not opened\n");
+                *hc_ret = (uint64_t)-3;
+                return;
+            }
+
+            off_t offset = (off_t)sector * 512;
+            if ((size_t)(offset + 512) > pv_disksize) {
+                fprintf(stderr, "ERROR: PV sector %u out of bounds (pv_disksize=%zu)\n", sector, pv_disksize);
                 memset(buffer_hva, 0, 512);
+                *hc_ret = (uint64_t)-4;
                 return;
             }
-            
-            ssize_t bytes_read = pread(disk_fd, buffer_hva, 512, offset);
+
+            ssize_t bytes_read = pread(pv_diskfd, buffer_hva, 512, offset);
             if (bytes_read != 512) {
-                fprintf(stderr, "WARNING: Read only %zd bytes from sector %u\n", 
-                        bytes_read, sector);
+                fprintf(stderr, "WARNING: PV read only %zd bytes from sector %u\n", bytes_read, sector);
+                *hc_ret = (uint64_t)-5;
+                return;
             }
-            
-            printf("[HYPERCALL] READ_SECTOR: sector=%u, buffer=0x%lx\n", 
-                   sector, buffer_gpa);
+
+            // success
+            *hc_ret = 0;
+            // printf("[HYPERCALL] READ_SECTOR: sector=%u, buffer=0x%lx\n", sector, buffer_gpa);
             break;
         }
-        
+
         case HC_TIMER_ID: {
             hc_timer_t *params = (hc_timer_t *)hypercall_buffer;
             usleep(params->usec);
-            printf("[HYPERCALL] TIMER: waited %u µs\n", params->usec);
+            *hc_ret = 0;
             break;
         }
-        
+
         case HC_SPRITE_DEF_ID: {
             hc_sprite_def_t *params = (hc_sprite_def_t *)hypercall_buffer;
             uint8_t id = params->id;
             uint32_t w = params->width;
             uint32_t h = params->height;
             uint64_t data_gpa = params->data_ptr;
-            
+
+            if (id >= MAX_SPRITES) {
+                fprintf(stderr, "ERROR: Sprite ID %u out of bounds\n", id);
+                *hc_ret = (uint64_t)-20;
+                return;
+            }
+
+            if (!ctxt) {
+                // Le contexte SDL n'est créé qu'après la config GPU côté guest
+                fprintf(stderr, "ERROR: gfx context not ready yet (ctxt==NULL)\n");
+                *hc_ret = (uint64_t)-21;
+                return;
+            }
+
             void *data_hva = guest_to_host(data_gpa, mem, ram_size);
             if (!data_hva) {
                 fprintf(stderr, "ERROR: Invalid sprite data pointer\n");
-                return;
-            }
-            
-            // TODO: Stocker le sprite pour l'affichage
-            printf("[HYPERCALL] SPRITE_DEF: id=%u, size=%ux%u\n", id, w, h);
-            if (id >= MAX_SPRITES) {
-                fprintf(stderr, "ERROR: Sprite ID %u out of bounds\n", id);
+                *hc_ret = (uint64_t)-22;
                 return;
             }
 
-            // Si un sprite existe déjà à cet ID, on le détruit d'abord (nettoyage)
             if (sprites[id].active && sprites[id].texture) {
                 gfx_sprite_destroy(sprites[id].texture);
+                sprites[id].texture = NULL;
             }
 
-            // CRÉATION : Convertir les pixels du guest (data_hva) en texture SDL
-            // ctxt est la variable globale du contexte graphique
             SDL_Texture *tex = gfx_sprite_create(ctxt, (uint8_t*)data_hva, w, h);
-            
-            if (tex) {
-                sprites[id].texture = tex;
-                sprites[id].width = w;
-                sprites[id].height = h;
-                sprites[id].visible = true; // Invisible par défaut ? À vérifier selon la consigne
-                sprites[id].active = true;
-                printf("[HYPERCALL] Sprite %u created\n", id);
+            if (!tex) {
+                fprintf(stderr, "ERROR: gfx_sprite_create failed\n");
+                *hc_ret = (uint64_t)-23;
+                return;
             }
 
+            sprites[id].texture = tex;
+            sprites[id].width = w;
+            sprites[id].height = h;
+            sprites[id].x = 0;
+            sprites[id].y = 0;
+            sprites[id].visible = false; // visibilité contrôlée par HC_SPRITE_VIS_ID
+            sprites[id].active = true;
+
+            *hc_ret = 0;
             break;
         }
-        
+
         case HC_SPRITE_VIS_ID: {
             hc_sprite_vis_t *params = (hc_sprite_vis_t *)hypercall_buffer;
-            printf("[HYPERCALL] SPRITE_VIS: id=%u, visible=%u\n", 
-                   params->id, params->visible);
-            if (params->id < MAX_SPRITES && sprites[params->id].active) {
-                sprites[params->id].visible = params->visible;
+
+            if (params->id >= MAX_SPRITES || !sprites[params->id].active) {
+                *hc_ret = (uint64_t)-30;
+                return;
             }
+
+            sprites[params->id].visible = (params->visible != 0);
+            *hc_ret = 0;
             break;
         }
-        
+
         case HC_SPRITE_POS_ID: {
             hc_sprite_pos_t *params = (hc_sprite_pos_t *)hypercall_buffer;
-            printf("[HYPERCALL] SPRITE_POS: id=%u, pos=(%u, %u)\n", 
-                   params->id, params->x, params->y);
-            if (params->id < MAX_SPRITES && sprites[params->id].active) {
-                sprites[params->id].x = params->x;
-                sprites[params->id].y = params->y;
+
+            if (params->id >= MAX_SPRITES || !sprites[params->id].active) {
+                *hc_ret = (uint64_t)-40;
+                return;
             }
+
+            sprites[params->id].x = params->x;
+            sprites[params->id].y = params->y;
+            *hc_ret = 0;
             break;
         }
-        
+
         default:
             fprintf(stderr, "ERROR: Unknown hypercall ID: %u\n", hc_id);
+            *hc_ret = (uint64_t)-100;
             break;
     }
 }
+
 
 void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_state){
     state_t actual_state = ide_states[*disk_state];
@@ -420,14 +459,16 @@ void *vCPU_thread(void *arg) {
     return NULL;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 4) {
-    err(1, "Usage: %s <ram_size> <guest_path> <disk_image>", argv[0]);
-    }   
+int main(int argc, char **argv)
+{
+    if (argc != 5) {
+        err(1, "Usage: %s <ram_size> <guest_path> <ide_disk_image> <pv_disk_image>", argv[0]);
+    }
 
     u_int ram_size = atoi(argv[1]);
     char *guest_path = argv[2];
-    char *disk_path = argv[3];
+    char *ide_disk_path = argv[3];
+    char *pv_disk_path  = argv[4];
 
     // Check the KVM version
     int kvmfd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
@@ -441,12 +482,12 @@ int main(int argc, char **argv) {
     if (version != KVM_API_VERSION)
         errx(1, "Error: KVM_GET_API_VERSION %d, expected %d!", version, KVM_API_VERSION);
 
-    // Open the KVM file descriptor
+    // Create VM
     int vmfd = ioctl(kvmfd, KVM_CREATE_VM, MACHINE_TYPE);
     if (vmfd < 0)
         err(1, "Error: KVM_CREATE_VM failed");
 
-    // Allocate the RAM memory
+    // Allocate RAM
     uint8_t *mem = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED)
         err(1, "Error: failed allocating guest memory");
@@ -462,7 +503,7 @@ int main(int argc, char **argv) {
     if (ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg) < 0)
         err(1, "Error: KVM_SET_USER_MEMORY_REGION");
 
-    // Creating VCPU
+    // Create VCPU
     int vcpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
     if (vcpufd < 0)
         err(1, "Error: KVM_CREATE_VCPU");
@@ -471,31 +512,27 @@ int main(int argc, char **argv) {
     if (vcpu_mmap_sz < 0)
         err(1, "Error: KVM_GET_VCPU_MMAP_SIZE");
 
-    if (vcpu_mmap_sz < sizeof(struct kvm_run))
+    if (vcpu_mmap_sz < (int)sizeof(struct kvm_run))
         err(1, "Error: KVM_GET_VCPU_MMAP_SIZE unexpectedly small");
 
     struct kvm_run *run = mmap(NULL, vcpu_mmap_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpufd, 0);
     if (run == MAP_FAILED)
         err(1, "Error: Failed to mmap vCPU");
 
-    // Initialize vCPU registers
+    // Init SREGS
     struct kvm_sregs sregs;
     if (ioctl(vcpufd, KVM_GET_SREGS, &sregs) < 0)
         err(1, "Error: KVM_GET_SREGS");
 
-    sregs.cs.base = 0;
-    sregs.cs.selector = 0;
-    sregs.ds.base = 0;
-    sregs.ds.selector = 0;
-    sregs.es.base = 0;
-    sregs.es.selector = 0;
-    sregs.ss.base = 0;
-    sregs.ss.selector = 0;
+    sregs.cs.base = 0; sregs.cs.selector = 0;
+    sregs.ds.base = 0; sregs.ds.selector = 0;
+    sregs.es.base = 0; sregs.es.selector = 0;
+    sregs.ss.base = 0; sregs.ss.selector = 0;
 
     if (ioctl(vcpufd, KVM_SET_SREGS, &sregs) < 0)
         err(1, "Error: KVM_SET_SREGS");
 
-    // Instruction pointer
+    // Init REGS
     struct kvm_regs regs;
     memset(&regs, 0, sizeof(regs));
     regs.rip = 0;
@@ -513,44 +550,48 @@ int main(int argc, char **argv) {
     read(fd, mem, ram_size);
     close(fd);
 
+    // Map hypercall buffer at end of guest RAM
     hypercall_buffer_gpa = ram_size - 4096;
     hypercall_buffer = mem + hypercall_buffer_gpa;
-    // On nettoie la zone pour être propre
     memset(hypercall_buffer, 0, 4096);
-    printf("Hypervisor: Hypercall buffer mapped at GPA 0x%lx\n", hypercall_buffer_gpa);
-    // Allouer le framebuffer à la taille max supportée
+    printf("Hypervisor: Hypercall buffer mapped at GPA 0x%lx (HVA=%p)\n", hypercall_buffer_gpa, hypercall_buffer);
+
+    // Allocate framebuffer
     size_t max_fb_size = compute_framebuffer_size(1920, 1080);
     uint8_t* framebuffer = allocate_framebuffer(vmfd, max_fb_size);
 
+    // Open IDE disk (emulated)
+    disk_fd = open(ide_disk_path, O_RDWR);
+    if (disk_fd < 0)
+        err(1, "Failed to open IDE disk image: %s", ide_disk_path);
+
+    struct stat st;
+    if (fstat(disk_fd, &st) < 0)
+        err(1, "Failed to stat IDE disk image");
+    disk_size = st.st_size;
+
+    // Open PV disk (paravirtualized)
+    pv_diskfd = open(pv_disk_path, O_RDONLY);
+    if (pv_diskfd < 0)
+        err(1, "Failed to open PV disk image: %s", pv_disk_path);
+
+    struct stat stpv;
+    if (fstat(pv_diskfd, &stpv) < 0)
+        err(1, "Failed to stat PV disk image");
+    pv_disksize = stpv.st_size;
+
     // Thread for vCPU
     pthread_t vCPU_th;
-    thread_input_t args = { 
-        .run = run, 
+    thread_input_t args = {
+        .run = run,
         .vcpufd = vcpufd,
-        .mem = mem,           
-        .ram_size = ram_size  
+        .mem = mem,
+        .ram_size = ram_size
     };
     if (pthread_create(&vCPU_th, NULL, vCPU_thread, &args) != 0)
         err(1, "pthread_create");
 
-    // Chargement du disque IDE
-    disk_fd = open(disk_path, O_RDWR);
-    if (disk_fd < 0) {
-        err(1, "Failed to open disk image: %s", disk_path);
-    }
-
-    struct stat st;
-    if (fstat(disk_fd, &st) < 0) {
-        err(1, "Failed to stat disk image");
-    }
-    disk_size = st.st_size;
-
-    // Initialisation du buffer d'hypercall
-    hypercall_buffer_gpa = ram_size - 4096;  // 4KB avant la fin
-    hypercall_buffer = mem + hypercall_buffer_gpa;
-    printf("Hypercall buffer mapped at GPA: 0x%lx (HVA: %p)\n", hypercall_buffer_gpa, hypercall_buffer);
-
-    // Boucle de l'affichage graphique
+    // Display loop
     bool done = false;
     while (!done) {
         if (gfx_keypressed() == SDLK_ESCAPE) {
@@ -559,10 +600,8 @@ int main(int argc, char **argv) {
         }
 
         state_t actual_state = graphic_states[graphic_state];
-
-        if(actual_state.op == OP_EMUL_END){ 
-            if(!graphic_created){
-                // Vérifier que le mode a bien été validé
+        if (actual_state.op == OP_EMUL_END) {
+            if (!graphic_created) {
                 if (gfx_mode.width > 0 && gfx_mode.height > 0) {
                     printf("Démarrage de l'affichage %dx%d@%dHz\n",
                            gfx_mode.width, gfx_mode.height, gfx_mode.refresh_rate);
@@ -578,9 +617,11 @@ int main(int argc, char **argv) {
     }
 
     pthread_join(vCPU_th, NULL);
-    
+
     if (ctxt) gfx_destroy(ctxt);
     munmap(framebuffer, max_fb_size);
+    close(pv_diskfd);
+    close(disk_fd);
     close(kvmfd);
     return 0;
 }

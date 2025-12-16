@@ -1,7 +1,7 @@
-# TODO
 # Top-level Makefile
 
 .PHONY: all guest vmm run clean
+RAMSIZE := 16777216
 
 # Build everything
 all: guest vmm
@@ -16,7 +16,7 @@ vmm:
 
 # Run the hypervisor, loading guest.bin
 run: all
-	./vmm/hypervisor 16777216 ./guest/guest.bin ./vmm/image.data
+	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin ./vmm/image.data ./vmm/image.data
 
 # Clean everything
 clean:
