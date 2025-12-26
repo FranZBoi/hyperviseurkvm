@@ -17,8 +17,6 @@
 #include "graphic_handler.h"
 #include <sys/stat.h>
 
-#define MACHINE_TYPE 0
-
 // REGISTRES POUR LE DISQUE IDE
 // Status register on the secondary bus (read-only)
 #define DISK_STATUS_REG 0x177
@@ -31,20 +29,13 @@
 
 // Hypercall shared buffer layout
 #define HYPERCALL_BUFSIZE      4096
-#define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   // uint64_t return value at end
+#define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   
 
-// Paravirtualized disk (2nd disk)
+// Paravirtualized disk 
 static int pv_diskfd = -1;
 static size_t pv_disksize = 0;
 
-typedef struct {
-    uint8_t val;
-    uint64_t ptr;  // a pointer
-} __attribute__((packed)) params_t;
-
-// Après les #define existants, ajoutez :
-
-// Hypercall IDs (doivent correspondre au guest)
+// Hypercall IDs 
 #define HC_PRINT_ID        1
 #define HC_READ_SECTOR_ID  2
 #define HC_TIMER_ID        3
@@ -52,7 +43,6 @@ typedef struct {
 #define HC_SPRITE_VIS_ID   5
 #define HC_SPRITE_POS_ID   6
 
-// Tableau global de sprites
 sprite_t sprites[MAX_SPRITES];
 
 extern gfx_context_t *ctxt;
@@ -79,8 +69,6 @@ static void process_pending_sprites(void)
     }
 }
 
-
-// Structures pour les paramètres (DOIVENT être identiques au guest)
 typedef struct {
     uint32_t sector;
     uint64_t buffer_ptr;
@@ -119,7 +107,6 @@ typedef struct {
     size_t ram_size;     
 } thread_input_t;
 
-// VARIABLES GLOBALES 
 // Affichage graphique
 gfx_mode_t gfx_mode = {};
 volatile int graphic_state = 0;
@@ -154,10 +141,12 @@ state_t ide_states[] = {
 // Buffer pour stocket la lecture d'un secteur du disque
 static uint8_t sector_buffer[512];
 
+// INTERRUPTIONS 
+int vmfd = -1;
+
 // LECTURE DU DISQUE IDE
 void read_sector(int sector) {
     off_t offset = sector * 512;
-    
     
     if (offset + 512 > disk_size) {
         fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
@@ -172,7 +161,7 @@ void read_sector(int sector) {
     } 
 }
 
-// Convertit une adresse guest (GPA) en adresse hôte (HVA)
+// Convertit une adresse guest en adresse hôte
 void* guest_to_host(uint64_t guest_addr, uint8_t *mem, size_t ram_size) {
     if (guest_addr >= ram_size) {
         fprintf(stderr, "ERROR: Guest address 0x%lx out of bounds (RAM: %zu)\n", 
@@ -248,7 +237,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
                 pending_pixels[id] = NULL;
             }
 
-            // copy pixels from guest into host buffer (RGBA8888 = 4 bytes/pixel in your pipeline)
+            // copy pixels from guest into host buffer 
             size_t nbytes = (size_t)w * (size_t)h * 4u;
             pending_pixels[id] = (uint8_t*)malloc(nbytes);
             if (!pending_pixels[id]) { *hc_ret = (uint64_t)-23; return; }
@@ -257,13 +246,11 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
             pending_w[id] = w;
             pending_h[id] = h;
 
-            // mark sprite slot active (texture may be created later)
             sprites[id].active = true;
             sprites[id].visible = false;
             sprites[id].x = 0;
             sprites[id].y = 0;
 
-            // If ctxt already exists, create texture immediately; else it will be created in process_pending_sprites()
             if (ctxt) {
                 SDL_Texture *tex = gfx_sprite_create(ctxt, pending_pixels[id], w, h);
                 if (tex) {
@@ -465,6 +452,33 @@ void *vCPU_thread(void *arg) {
     return NULL;
 }
 
+void inject_irq(int irq_number) {
+    if (vmfd < 0) return;
+
+    struct kvm_irq_level irq_level;
+    irq_level.irq = irq_number;
+    
+    // Niveau 1 (Actif)
+    irq_level.level = 1;
+    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
+        perror("KVM_IRQ_LINE high");
+        
+    // Niveau 0 (Inactif)
+    irq_level.level = 0;
+    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
+        perror("KVM_IRQ_LINE low");
+}
+
+void *timer_thread(void *arg) {
+    bool *done = (bool *)arg;
+    while (!(*done)) {
+        usleep(33333); // 30fps 
+        inject_irq(0);  
+    }
+    return NULL;
+}
+
+
 int main(int argc, char **argv)
 {
     if (argc != 5) {
@@ -489,7 +503,7 @@ int main(int argc, char **argv)
         errx(1, "Error: KVM_GET_API_VERSION %d, expected %d!", version, KVM_API_VERSION);
 
     // Create VM
-    int vmfd = ioctl(kvmfd, KVM_CREATE_VM, MACHINE_TYPE);
+    vmfd = ioctl(kvmfd, KVM_CREATE_VM, 0);
     if (vmfd < 0)
         err(1, "Error: KVM_CREATE_VM failed");
 
@@ -508,6 +522,25 @@ int main(int argc, char **argv)
 
     if (ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg) < 0)
         err(1, "Error: KVM_SET_USER_MEMORY_REGION");
+
+    // Interrupt
+    if (ioctl(vmfd, KVM_CREATE_IRQCHIP, NULL) < 0)
+        err(1, "Error: KVM_CREATE_IRQCHIP failed");
+
+    struct kvm_irqchip irqchip = {
+        .chip_id = 0, // PIC1 (Master)
+    };
+
+    // 1. Lire la config actuelle
+    if (ioctl(vmfd, KVM_GET_IRQCHIP, &irqchip) < 0)
+        err(1, "Error: KVM_GET_IRQCHIP");
+
+    // 2. Activer Auto-EOI
+    irqchip.chip.pic.auto_eoi = 1;
+
+    // 3. Appliquer la config
+    if (ioctl(vmfd, KVM_SET_IRQCHIP, &irqchip) < 0)
+        err(1, "Error: KVM_SET_IRQCHIP");
 
     // Create VCPU
     int vcpufd = ioctl(vmfd, KVM_CREATE_VCPU, 0);
@@ -596,6 +629,13 @@ int main(int argc, char **argv)
     };
     if (pthread_create(&vCPU_th, NULL, vCPU_thread, &args) != 0)
         err(1, "pthread_create");
+    
+    // Thread pour les interruptions timer
+    pthread_t timer_th;
+    bool timer_done = false; 
+    if (pthread_create(&timer_th, NULL, timer_thread, &timer_done) != 0) {
+        err(1, "pthread_create timer");
+    }
 
     // Display loop
     bool done = false;
@@ -603,6 +643,7 @@ int main(int argc, char **argv)
         if (gfx_keypressed() == SDLK_ESCAPE) {
             printf("ESC key pressed: Leaving VM...\n");
             done = true;
+            timer_done = true;
         }
 
         state_t actual_state = graphic_states[graphic_state];
@@ -625,6 +666,7 @@ int main(int argc, char **argv)
     }
 
     pthread_join(vCPU_th, NULL);
+    pthread_join(timer_th, NULL);
 
     if (ctxt) gfx_destroy(ctxt);
     munmap(framebuffer, max_fb_size);

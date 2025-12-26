@@ -5,10 +5,9 @@
 #include "com1.h"
 #include "gpu.h"
 
-// Port PMIO pour déclencher l'hypercall (DOIT correspondre à votre VMM)
 #define HYPERCALL_PORT 0x500
 
-// Numéros des fonctions (Hypercall IDs)
+// Hypercall IDs
 #define HC_PRINT_ID        1
 #define HC_READ_SECTOR_ID  2
 #define HC_TIMER_ID        3
@@ -19,20 +18,17 @@
 #define HYPERCALL_BUFSIZE      4096
 #define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)
 
-#ifndef GUEST_RAM_SIZE
-#define GUEST_RAM_SIZE 16777216u  // doit matcher le Makefile (RAMSIZE)
-#endif
+#define GUEST_RAM_SIZE 16777216u
 
 #define HYPERCALL_BUF_GPA (GUEST_RAM_SIZE - 4096u)
 
 static volatile uint8_t  * const hc_buffer = (volatile uint8_t*)HYPERCALL_BUF_GPA;
 static volatile uint64_t * const hc_ret    = (volatile uint64_t*)(HYPERCALL_BUF_GPA + HYPERCALL_RET_OFFSET);
 
-
-// Structures des paramètres (PACKED pour compatibilité binaire)
+// Structures des paramètres 
 typedef struct {
     uint32_t sector;
-    uint64_t buffer_ptr; // Pointeur vers le buffer de destination (Guest Physical Address)
+    uint64_t buffer_ptr; // Pointeur vers le buffer de destination 
 } __attribute__((packed)) hc_disk_t;
 
 typedef struct {
@@ -79,7 +75,7 @@ uint64_t hypercall(uint16_t id, void* params, uint32_t size)
 
 typedef struct {
     uint8_t val;
-    uint64_t ptr;  // a pointer
+    uint64_t ptr; 
 } __attribute__((packed)) params_t;
 
 void print(char* string){
@@ -211,7 +207,6 @@ void read_sector_paravirt(uint32_t sector, void* buffer)
 }
 
 
-// Version optimisée de draw_image_from_disk
 void draw_image_paravirt(int width, int height)
 {
     static uint8_t sector_buffer[512] __attribute__((aligned(512)));
@@ -220,12 +215,11 @@ void draw_image_paravirt(int width, int height)
     print("Chargement image (Hypercall)...\n");
 
     int current_sector = 0;
-    int buffer_index = 512; // force first read
+    int buffer_index = 512; 
 
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
 
-            // Lire 3 octets (R,G,B) en gérant le passage de secteur
             uint8_t rgb[3];
 
             for (int k = 0; k < 3; k++) {
@@ -237,16 +231,14 @@ void draw_image_paravirt(int width, int height)
                 rgb[k] = data[buffer_index++];
             }
 
-            // Même convention que draw_image_from_disk(): rgb[0]=R, rgb[1]=G, rgb[2]=B
+            //rgb[0]=R, rgb[1]=G, rgb[2]=B
             uint32_t color = ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
             gpu_putpixel(x, y, color);
         }
     }
 }
 
-
-
-void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels)
+void setup_sprite(uint8_t id, uint32_t w, uint32_t h, void* pixels)
 {
     hc_sprite_def_t params = {
         .id = id,
@@ -256,6 +248,7 @@ void setup_sprite(uint8_t id, uint32_t w, uint32_t h, uint32_t* pixels)
     };
     (void)hypercall(HC_SPRITE_DEF_ID, &params, sizeof(params));
 }
+
 
 void move_sprite(uint8_t id, uint32_t x, uint32_t y) {
     hc_sprite_pos_t params = { .id = id, .x = x, .y = y };
@@ -268,26 +261,8 @@ void show_sprite(uint8_t id, uint8_t visible)
     (void)hypercall(HC_SPRITE_VIS_ID, &params, sizeof(params));
 }
 
-void guest_main_old() {
-    idt_init();  // Initialize interrupt subsystem
-    sti();       // Enable hardware interrupts
-
-    init_serial();
-    print("facile ce sport\n");
-
-    
-    uint16_t buffer[256];
-
-    gpu_init_mode(1920, 1080, 60);
-    activate_disk();
-    draw_image_from_disk(500, 500);
-
-    uint32_t color = gpu_getpixel(10, 20);
-    halt();
-}
-
 typedef struct __attribute__((packed)) {
-    uint8_t b, g, r, a;   // IMPORTANT: même layout que pixel_t côté VMM (b,g,r,a)
+    uint8_t b, g, r, a;   
 } pixel_t;
 
 void demo_bouncing_sprite(void)
@@ -299,10 +274,8 @@ void demo_bouncing_sprite(void)
     const uint32_t screen_w = 1920;
     const uint32_t screen_h = 1080;
 
-    // Pixels RGBA (b,g,r,a) comme pixel_t côté VMM
     static pixel_t spr_pixels[SPR_COUNT][SPR_W * SPR_H];
 
-    // 8 couleurs différentes (b,g,r,a)
     static const pixel_t colors[SPR_COUNT] = {
         { .b = 0,   .g = 0,   .r = 255, .a = 255 }, // rouge
         { .b = 0,   .g = 255, .r = 0,   .a = 255 }, // vert
@@ -311,7 +284,7 @@ void demo_bouncing_sprite(void)
         { .b = 255, .g = 255, .r = 0,   .a = 255 }, // cyan (G+B)
         { .b = 255, .g = 0,   .r = 255, .a = 255 }, // magenta (R+B)
         { .b = 255, .g = 255, .r = 255, .a = 255 }, // blanc
-        { .b = 0,   .g = 128, .r = 255, .a = 255 }, // orange-ish
+        { .b = 0,   .g = 128, .r = 255, .a = 255 }, // orange
     };
 
     // Etat (positions/vitesses) pour 8 sprites
@@ -358,7 +331,7 @@ static void load_rgb24_image_to_pixels_paravirt(uint32_t width, uint32_t height,
     static uint8_t sector_buffer[512] __attribute__((aligned(512)));
 
     uint32_t current_sector = 0;
-    uint32_t buffer_index = 512; // force first read
+    uint32_t buffer_index = 512; 
 
     for (uint32_t y = 0; y < height; y++) {
         for (uint32_t x = 0; x < width; x++) {
@@ -393,13 +366,10 @@ void demo_bouncing_images_4x(void)
     const uint32_t screen_w = 1920;
     const uint32_t screen_h = 1080;
 
-    // Une seule copie de l'image en RAM guest (1MB environ)
     static pixel_t img_pixels[IMG_W * IMG_H];
 
-    // Charger l'image depuis le disque PV (même source que draw_image_paravirt)
     load_rgb24_image_to_pixels_paravirt(IMG_W, IMG_H, img_pixels);
 
-    // 4 sprites différents, mais même data_ptr (le VMM copiera dans sa texture)
     int32_t x[SPR_COUNT]  = { 0, (int32_t)(screen_w - IMG_W), 0, (int32_t)(screen_w - IMG_W) };
     int32_t y[SPR_COUNT]  = { 0, 0, (int32_t)(screen_h - IMG_H), (int32_t)(screen_h - IMG_H) };
     int32_t vx[SPR_COUNT] = { 2, -3,  4, -2 };
@@ -407,6 +377,8 @@ void demo_bouncing_images_4x(void)
 
     const int32_t max_x = (int32_t)screen_w - (int32_t)IMG_W;
     const int32_t max_y = (int32_t)screen_h - (int32_t)IMG_H;
+
+    uint32_t last_tick = timer_ticks;
 
     for (uint32_t id = 0; id < SPR_COUNT; id++) {
         setup_sprite((uint8_t)id, IMG_W, IMG_H, (uint32_t*)img_pixels);
@@ -427,8 +399,10 @@ void demo_bouncing_images_4x(void)
             move_sprite((uint8_t)id, (uint32_t)x[id], (uint32_t)y[id]);
         }
 
-        hc_timer_t t = { .usec = 16666 };
-        (void)hypercall(HC_TIMER_ID, &t, sizeof(t));
+        while (timer_ticks == last_tick) {
+            asm volatile("hlt"); // Pause jusqu'à la prochaine interruption
+        }
+        last_tick = timer_ticks;
     }
 }
 
@@ -451,28 +425,12 @@ void guest_main() {
     init_serial();
     print("Demarrage Guest Paravirtualise\n");
 
-    // Initialisation GPU (inchangé pour l'instant sauf si vous paravirtualisez aussi le GPU)
+    // Initialisation GPU
     gpu_init_mode(1920, 1080, 60);
 
-    // --- TEST DISQUE PARAVIRTUALISÉ ---
-    // Plus besoin de activate_disk() ou de polling BSY
     draw_image_paravirt(500, 500);
-    //draw_image_from_disk(500, 500);
 
     demo_bouncing_images_4x();
-
-    //demo_bouncing_sprite();
-
-    /*
-    // --- TEST SPRITES (Exemple) ---
-    // Création d'un sprite carré rouge de 32x32
-    static uint32_t sprite_data[32*32];
-    for(int i=0; i<32*32; i++) sprite_data[i] = 0xFF0000;
-    
-    setup_sprite(0, 32, 32, sprite_data);
-    move_sprite(0, 100, 100);
-    show_sprite(0, 1); // Rendre visible
-    */
 
     halt();
 }

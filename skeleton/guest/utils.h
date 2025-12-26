@@ -10,4 +10,6 @@ u_int rand();
 void memset(void *dst, uint8_t value, u_int count);
 void memcpy(void *dst, void *src, u_int count);
 
+void print(char *string);
+
 #endif

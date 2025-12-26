@@ -54,9 +54,18 @@ static idt_entry_t idt_build_entry(uint16_t selector, uint32_t offset, uint8_t t
 // Low level handler defined in idt_asm.s
 void _irq0();
 
+volatile uint32_t timer_ticks = 0;
 // IRQ handler
 void irq_handler(uint32_t irq_number) {
-    // TODO
+    switch(irq_number) {
+        case 0: // Timer
+            timer_ticks++;
+            break;
+            
+        default:
+            print("Unknown IRQ received\n");
+            break;
+    }
 }
 
 void idt_init() {
