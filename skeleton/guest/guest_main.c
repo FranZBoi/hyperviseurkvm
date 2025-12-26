@@ -56,6 +56,16 @@ typedef struct {
 // Fonction générique pour déclencher l'hypercall
 static inline void compiler_barrier(void) { asm volatile("" ::: "memory"); }
 
+#define KBD_SHM_GPA (GUEST_RAM_SIZE - 8192u)
+
+typedef struct __attribute__((packed)) {
+    volatile uint32_t seq;
+    volatile uint32_t key;
+} kbd_shm_t;
+
+static volatile kbd_shm_t * const kbd_shm = (volatile kbd_shm_t*)KBD_SHM_GPA;
+
+
 uint64_t hypercall(uint16_t id, void* params, uint32_t size)
 {
     if (params && size > 0) {

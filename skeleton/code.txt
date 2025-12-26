@@ -26,6 +26,7 @@ FILE: ./guest/idt.c
 #include "utils.h"
 #include "descriptors.h"
 #include "x86.h"
+#include "keyboard.h"
 
 #define GDT_KERNEL_CODE_SELECTOR 0x08
 
@@ -77,15 +78,52 @@ static idt_entry_t idt_build_entry(uint16_t selector, uint32_t offset, uint8_t t
 
 // Low level handler defined in idt_asm.s
 void _irq0();
+void _irq1();
+
+volatile uint32_t last_key = 0;
+static volatile uint32_t last_seq = 0;
 
 volatile uint32_t timer_ticks = 0;
+
+static void print_hex32(uint32_t v) {
+    static const char hexdigits[] = "0123456789ABCDEF";
+    char s[2 + 8 + 2]; // "0x" + 8 digits + "\n" + '\0' = 12
+    s[0] = '0';
+    s[1] = 'x';
+    for (int i = 0; i < 8; i++) {
+        int shift = 28 - 4 * i;
+        s[2 + i] = hexdigits[(v >> shift) & 0xF];
+    }
+    s[10] = '\n';
+    s[11] = '\0';
+    print(s);
+}
+
 // IRQ handler
 void irq_handler(uint32_t irq_number) {
     switch(irq_number) {
         case 0: // Timer
             timer_ticks++;
             break;
-            
+         case 1: { // Keyboard IRQ
+            uint32_t seq = KBD_SHM->seq;
+            if (seq != last_seq) {
+                last_seq = seq;
+                last_key = KBD_SHM->key;
+
+                // Affichage
+                if (last_key >= 32 && last_key <= 126) {
+                    char c[2];
+                    c[0] = (char)last_key;
+                    c[1] = '\0';
+                    print(c);
+                    print("\n");
+                } else {
+                    print_hex32(last_key);
+                }
+            }
+            break;
+        }
         default:
             print("Unknown IRQ received\n");
             break;
@@ -101,6 +139,7 @@ void idt_init() {
 
     // Install handler for IRQ0
     idt[0] = idt_build_entry(GDT_KERNEL_CODE_SELECTOR, (uint32_t)_irq0, TYPE_INTERRUPT_GATE, DPL_KERNEL);
+    idt[1] = idt_build_entry(GDT_KERNEL_CODE_SELECTOR, (uint32_t)_irq1, TYPE_INTERRUPT_GATE, DPL_KERNEL);
 
     idt_load(&idt_ptr);
 }
@@ -123,6 +162,12 @@ idt_load:
 global _irq0
 _irq0:
     push    0  ; put irq number on the stack
+    jmp     irq_handler_wrapper
+
+; Low-level hardware interrupts handler for irq1
+global _irq1
+_irq1:
+    push    1  ; put irq number on the stack
     jmp     irq_handler_wrapper
 
 extern irq_handler
@@ -249,6 +294,16 @@ typedef struct {
 
 // Fonction générique pour déclencher l'hypercall
 static inline void compiler_barrier(void) { asm volatile("" ::: "memory"); }
+
+#define KBD_SHM_GPA (GUEST_RAM_SIZE - 8192u)
+
+typedef struct __attribute__((packed)) {
+    volatile uint32_t seq;
+    volatile uint32_t key;
+} kbd_shm_t;
+
+static volatile kbd_shm_t * const kbd_shm = (volatile kbd_shm_t*)KBD_SHM_GPA;
+
 
 uint64_t hypercall(uint16_t id, void* params, uint32_t size)
 {
@@ -1200,6 +1255,29 @@ int vsnprintf(char *dest, int size, const char *fmt, va_list args) {
 
 
 ========================================
+FILE: ./guest/keyboard.h
+========================================
+#ifndef _KEYBOARD_H_
+#define _KEYBOARD_H_
+
+#include <stdint.h>
+
+// Dans ton projet, la RAM guest est 16 MiB (cf. GUEST_RAM_SIZE dans guest_main.c). [file:1]
+#define GUEST_RAM_SIZE 16777216u
+
+// Page clavier: une page avant le buffer hypercall (qui est à GUEST_RAM_SIZE - 4096). [file:1]
+#define KBD_SHM_GPA (GUEST_RAM_SIZE - 8192u)
+
+typedef struct __attribute__((packed)) {
+    volatile uint32_t seq;
+    volatile uint32_t key;   // SDL_Keycode 32-bit publié par le VMM
+} kbd_shm_t;
+
+#define KBD_SHM ((volatile kbd_shm_t*)KBD_SHM_GPA)
+
+#endif
+
+========================================
 FILE: ./guest/guest.ld
 ========================================
 OUTPUT_FORMAT("binary")
@@ -1404,7 +1482,7 @@ typedef struct {
     uint32_t y;
 } __attribute__((packed)) hc_sprite_pos_t;
 
-// Variables globales pour l'hypercall buffer
+// Variables globales pour l'hypercall buffer de l'affichage
 static uint8_t *hypercall_buffer = NULL;
 static uint64_t hypercall_buffer_gpa = 0; // Guest Physical Address
 
@@ -1414,6 +1492,29 @@ typedef struct {
     uint8_t *mem;        
     size_t ram_size;     
 } thread_input_t;
+
+// Hypercall buffer pour le clavier
+// Keyboard shared page (separate from hypercall page)
+static uint8_t  *kbd_page = NULL;
+static uint64_t  kbd_page_gpa = 0;
+
+typedef struct __attribute__((packed)) {
+    volatile uint32_t seq;   // incremented by VMM
+    volatile uint32_t key;   // SDL_Keycode (32-bit)
+} kbd_shm_t;
+
+static inline void kbd_publish(SDL_Keycode key)
+{
+    if (!kbd_page) return;
+    kbd_shm_t *k = (kbd_shm_t*)kbd_page;
+
+    // write key first, then seq (so guest sees a consistent pair)
+    k->key = (uint32_t)key;
+    __sync_synchronize();      // full barrier
+    k->seq = k->seq + 1;
+    __sync_synchronize();
+}
+
 
 // Affichage graphique
 gfx_mode_t gfx_mode = {};
@@ -1777,12 +1878,11 @@ void inject_irq(int irq_number) {
         perror("KVM_IRQ_LINE low");
 }
 
-// Thread dédié au Timer (IRQ 0)
 void *timer_thread(void *arg) {
     bool *done = (bool *)arg;
     while (!(*done)) {
-        usleep(100000); // 100ms (10Hz)
-        inject_irq(0);  // Injecte IRQ 0 (Timer)
+        usleep(33333); // 30fps 
+        inject_irq(0);  
     }
     return NULL;
 }
@@ -1898,11 +1998,17 @@ int main(int argc, char **argv)
     read(fd, mem, ram_size);
     close(fd);
 
-    // Map hypercall buffer at end of guest RAM
+    // Map hypercall buffer at end of guest RAM for display
     hypercall_buffer_gpa = ram_size - 4096;
     hypercall_buffer = mem + hypercall_buffer_gpa;
     memset(hypercall_buffer, 0, 4096);
     printf("Hypervisor: Hypercall buffer mapped at GPA 0x%lx (HVA=%p)\n", hypercall_buffer_gpa, hypercall_buffer);
+
+    // Hypercall buffer for keyboard
+    kbd_page_gpa = ram_size - 8192;
+    kbd_page = mem + kbd_page_gpa;
+    memset(kbd_page, 0, 4096);
+    printf("Keyboard SHM mapped at GPA 0x%lx HVA %p\n", kbd_page_gpa, kbd_page);
 
     // Allocate framebuffer
     size_t max_fb_size = compute_framebuffer_size(1920, 1080);
@@ -1949,11 +2055,17 @@ int main(int argc, char **argv)
     // Display loop
     bool done = false;
     while (!done) {
-        if (gfx_keypressed() == SDLK_ESCAPE) {
+        SDL_Keycode key = gfx_keypressed();
+
+        if (key == SDLK_ESCAPE) {
             printf("ESC key pressed: Leaving VM...\n");
             done = true;
             timer_done = true;
+        } else if (key != 0) {
+            kbd_publish(key);
+            inject_irq(1);
         }
+
 
         state_t actual_state = graphic_states[graphic_state];
         if (actual_state.op == OP_EMUL_END) {

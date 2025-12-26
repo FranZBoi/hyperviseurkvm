@@ -31,6 +31,8 @@
 #define HYPERCALL_BUFSIZE      4096
 #define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   
 
+bool done = false;
+
 // Paravirtualized disk 
 static int pv_diskfd = -1;
 static size_t pv_disksize = 0;
@@ -96,7 +98,7 @@ typedef struct {
     uint32_t y;
 } __attribute__((packed)) hc_sprite_pos_t;
 
-// Variables globales pour l'hypercall buffer
+// Variables globales pour l'hypercall buffer de l'affichage
 static uint8_t *hypercall_buffer = NULL;
 static uint64_t hypercall_buffer_gpa = 0; // Guest Physical Address
 
@@ -104,8 +106,31 @@ typedef struct {
     struct kvm_run *run;
     int vcpufd;
     uint8_t *mem;        
-    size_t ram_size;     
+    size_t ram_size;   
 } thread_input_t;
+
+// Hypercall buffer pour le clavier
+// Keyboard shared page (separate from hypercall page)
+static uint8_t  *kbd_page = NULL;
+static uint64_t  kbd_page_gpa = 0;
+
+typedef struct __attribute__((packed)) {
+    volatile uint32_t seq;   // incremented by VMM
+    volatile uint32_t key;   // SDL_Keycode (32-bit)
+} kbd_shm_t;
+
+static inline void kbd_publish(SDL_Keycode key)
+{
+    if (!kbd_page) return;
+    kbd_shm_t *k = (kbd_shm_t*)kbd_page;
+
+    // write key first, then seq (so guest sees a consistent pair)
+    k->key = (uint32_t)key;
+    __sync_synchronize();      // full barrier
+    k->seq = k->seq + 1;
+    __sync_synchronize();
+}
+
 
 // Affichage graphique
 gfx_mode_t gfx_mode = {};
@@ -392,7 +417,6 @@ void *vCPU_thread(void *arg) {
     int vcpufd = args->vcpufd;
     uint8_t *mem = args->mem;         
     size_t ram_size = args->ram_size; 
-    bool done = false;
     
     while(!done){
         // Runs the vCPU until encountering a VM_EXIT (blocking call)
@@ -470,8 +494,7 @@ void inject_irq(int irq_number) {
 }
 
 void *timer_thread(void *arg) {
-    bool *done = (bool *)arg;
-    while (!(*done)) {
+    while (!done) {
         usleep(33333); // 30fps 
         inject_irq(0);  
     }
@@ -589,11 +612,17 @@ int main(int argc, char **argv)
     read(fd, mem, ram_size);
     close(fd);
 
-    // Map hypercall buffer at end of guest RAM
+    // Map hypercall buffer at end of guest RAM for display
     hypercall_buffer_gpa = ram_size - 4096;
     hypercall_buffer = mem + hypercall_buffer_gpa;
     memset(hypercall_buffer, 0, 4096);
     printf("Hypervisor: Hypercall buffer mapped at GPA 0x%lx (HVA=%p)\n", hypercall_buffer_gpa, hypercall_buffer);
+
+    // Hypercall buffer for keyboard
+    kbd_page_gpa = ram_size - 8192;
+    kbd_page = mem + kbd_page_gpa;
+    memset(kbd_page, 0, 4096);
+    printf("Keyboard SHM mapped at GPA 0x%lx HVA %p\n", kbd_page_gpa, kbd_page);
 
     // Allocate framebuffer
     size_t max_fb_size = compute_framebuffer_size(1920, 1080);
@@ -638,13 +667,18 @@ int main(int argc, char **argv)
     }
 
     // Display loop
-    bool done = false;
     while (!done) {
-        if (gfx_keypressed() == SDLK_ESCAPE) {
+        SDL_Keycode key = gfx_keypressed();
+
+        if (key == SDLK_ESCAPE) {
             printf("ESC key pressed: Leaving VM...\n");
             done = true;
             timer_done = true;
+        } else if (key != 0) {
+            kbd_publish(key);
+            inject_irq(1);
         }
+
 
         state_t actual_state = graphic_states[graphic_state];
         if (actual_state.op == OP_EMUL_END) {

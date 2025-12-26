@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "descriptors.h"
 #include "x86.h"
+#include "keyboard.h"
 
 #define GDT_KERNEL_CODE_SELECTOR 0x08
 
@@ -53,15 +54,36 @@ static idt_entry_t idt_build_entry(uint16_t selector, uint32_t offset, uint8_t t
 
 // Low level handler defined in idt_asm.s
 void _irq0();
+void _irq1();
+
+volatile uint32_t last_key = 0;
+static volatile uint32_t last_seq = 0;
 
 volatile uint32_t timer_ticks = 0;
+
 // IRQ handler
 void irq_handler(uint32_t irq_number) {
     switch(irq_number) {
         case 0: // Timer
             timer_ticks++;
             break;
-            
+         case 1: { // Keyboard IRQ
+            uint32_t seq = KBD_SHM->seq;
+            if (seq != last_seq) {
+                last_seq = seq;
+                last_key = KBD_SHM->key;
+
+                // Affichage
+                if (last_key >= 32 && last_key <= 126) {
+                    char c[2];
+                    c[0] = (char)last_key;
+                    c[1] = '\0';
+                    print(c);
+                    print("\n");
+                }
+            }
+            break;
+        }
         default:
             print("Unknown IRQ received\n");
             break;
@@ -77,6 +99,7 @@ void idt_init() {
 
     // Install handler for IRQ0
     idt[0] = idt_build_entry(GDT_KERNEL_CODE_SELECTOR, (uint32_t)_irq0, TYPE_INTERRUPT_GATE, DPL_KERNEL);
+    idt[1] = idt_build_entry(GDT_KERNEL_CODE_SELECTOR, (uint32_t)_irq1, TYPE_INTERRUPT_GATE, DPL_KERNEL);
 
     idt_load(&idt_ptr);
 }
