@@ -16,6 +16,7 @@ Toutes les fonctionnalités demandées dans les 5 laboratoires on été impléme
 - En pressant ESC, le message "ESC key pressed: Leaving VM..." s'affiche dans le terminal
 - Le programme n'est plus dans la boucle principale
 - Mais la fenêtre ne se ferme jamais et le VMM reste bloqué quelque part
+- Les print d'interruptions ne s'affichent d'ailleurs qu'une fois la demo_bouncing_images_4x fermée
 
 **Comment reproduire** :
 
@@ -240,7 +241,7 @@ make clean
 
 ## Auteurs
 
-Benno Reinardt
+Benno Reinhard
 
 Francesco Corvaglia
 
