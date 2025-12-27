@@ -1,6 +1,9 @@
 #include "draw_utils.h"
 #include "drivers/hypercall.h"
 #include "idt.h"
+#include "drivers/gpu.h"
+#include "drivers/com1.h"
+#include "drivers/disk.h"
 
 void draw_diagonal_gradient(uint32_t width, uint32_t height) {
     uint32_t max_d = (width - 1) + (height - 1);
@@ -184,7 +187,7 @@ void demo_bouncing_sprite(void)
     }
 }
 
-static void load_rgb24_image_to_pixels_paravirt(uint32_t width, uint32_t height, pixel_t *out)
+void load_rgb24_image_to_pixels_paravirt(uint32_t width, uint32_t height, pixel_t *out)
 {
     static uint8_t sector_buffer[512] __attribute__((aligned(512)));
 

@@ -198,7 +198,7 @@ void inject_irq(int irq_number) {
         perror("KVM_IRQ_LINE low");
 }
 
-void *timer_thread(void *arg) {
+void *timer_thread() {
     while (!done) {
         usleep(33333); // 30fps 
         inject_irq(0);  
@@ -256,7 +256,6 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
             uint32_t h  = params->height;
             uint64_t data_gpa = params->data_ptr;
 
-            if (id >= MAX_SPRITES) { *hc_ret = (uint64_t)-20; return; }
             if (w == 0 || h == 0)  { *hc_ret = (uint64_t)-21; return; }
 
             void *data_hva = guest_to_host(data_gpa, mem, ram_size);
@@ -306,7 +305,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
 
         case HC_SPRITE_VIS_ID: {
             hc_sprite_vis_t *params = (hc_sprite_vis_t *)hypercall_buffer;
-            if (params->id >= MAX_SPRITES || !sprites[params->id].active) { *hc_ret = (uint64_t)-30; return; }
+            if (!sprites[params->id].active) { *hc_ret = (uint64_t)-30; return; }
             sprites[params->id].visible = (params->visible != 0);
             *hc_ret = 0;
             break;
@@ -314,7 +313,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
 
         case HC_SPRITE_POS_ID: {
             hc_sprite_pos_t *params = (hc_sprite_pos_t *)hypercall_buffer;
-            if (params->id >= MAX_SPRITES || !sprites[params->id].active) { *hc_ret = (uint64_t)-40; return; }
+            if (!sprites[params->id].active) { *hc_ret = (uint64_t)-40; return; }
             sprites[params->id].x = params->x;
             sprites[params->id].y = params->y;
             *hc_ret = 0;
@@ -435,7 +434,11 @@ int main(int argc, char **argv)
     if (fd < 0)
         err(1, "Failed to open guest.bin");
 
-    read(fd, mem, ram_size);
+    int bytes_read = read(fd, mem, ram_size);
+    if (bytes_read == -1) {
+        err(1, "Failed to read guest.bin\n");
+    }
+
     close(fd);
 
     // Map hypercall buffer at end of guest RAM for display

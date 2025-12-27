@@ -9,7 +9,7 @@
 #include "gfx.h"
 
 bool is_mode_supported(uint16_t width, uint16_t height, uint16_t refresh) {
-    for (int i = 0; i < NUM_SUPPORTED_MODES; i++) {
+    for (uint64_t i = 0; i < NUM_SUPPORTED_MODES; i++) {
         if (SUPPORTED_MODES[i].width == width &&
             SUPPORTED_MODES[i].height == height &&
             SUPPORTED_MODES[i].refresh_rate == refresh) {

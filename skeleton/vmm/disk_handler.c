@@ -10,13 +10,13 @@ state_t ide_states[] = {
     { OP_WRITE_EQUAL, DISK_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
     { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Disk ready
     { OP_WRITE, DISK_DATA_BASE_REG + 2, 0x1, 2, NULL }, // Sector count = 1
-    { OP_WRITE, DISK_DATA_BASE_REG+3, NULL, 2, NULL }, // LBA bits 0-7 (secteur faible)
-    { OP_WRITE, DISK_DATA_BASE_REG+4, NULL, 2, NULL }, // LBA bits 8-15
-    { OP_WRITE, DISK_DATA_BASE_REG+5, NULL, 2, NULL }, // LBA bits 16-23
-    { OP_WRITE, DISK_DATA_BASE_REG+6, NULL, 2, NULL }, // LBA bits 24-27 + flag LBA
+    { OP_WRITE, DISK_DATA_BASE_REG+3, 0, 2, NULL }, // LBA bits 0-7 (secteur faible)
+    { OP_WRITE, DISK_DATA_BASE_REG+4, 0, 2, NULL }, // LBA bits 8-15
+    { OP_WRITE, DISK_DATA_BASE_REG+5, 0, 2, NULL }, // LBA bits 16-23
+    { OP_WRITE, DISK_DATA_BASE_REG+6, 0, 2, NULL }, // LBA bits 24-27 + flag LBA
     { OP_WRITE_EQUAL, DISK_CMD_REG, 0x20, 2, NULL }, // Command: read sectors with retry
     { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Wait again for drive to be ready
-    { OP_READ_INJECT, DISK_DATA_BASE_REG, NULL, 2, NULL }, // Sending disk data
+    { OP_READ_INJECT, DISK_DATA_BASE_REG, 0, 2, NULL }, // Sending disk data
     { OP_EMUL_END, 0, 0, 0, NULL }
 };
 
@@ -24,7 +24,7 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_s
     state_t actual_state = ide_states[*disk_state];
     static int sector_offset; 
     static uint16_t *sector_data;
-    int sector_count = 1;
+    int sector_count __attribute__((unused));
     uint32_t lba_bits = 0;
 
     if (actual_state.op == OP_WRITE_EQUAL) {
@@ -117,7 +117,7 @@ void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_s
 void read_sector(int sector, size_t disk_size, uint8_t *sector_buffer, int disk_fd) {
     off_t offset = sector * 512;
     
-    if (offset + 512 > disk_size) {
+    if ((size_t)(offset + 512) > disk_size) {
         fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
         memset(sector_buffer, 0, 512);
         return;

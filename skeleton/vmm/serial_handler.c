@@ -39,7 +39,7 @@ void serial_io_handler(const struct kvm_run *run,int *state, bool* COM1_config_d
     if (actual_state.op == OP_WRITE_EQUAL) {
         if (run->io.direction == KVM_EXIT_IO_OUT) {
             uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
+            uint32_t value __attribute__((unused));
 
             switch (run->io.size) {
                 case 1: value = *(uint8_t *)addr; break;
