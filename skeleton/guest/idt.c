@@ -79,7 +79,6 @@ void irq_handler(uint32_t irq_number) {
                     c[0] = (char)last_key;
                     c[1] = '\0';
                     print(c);
-                    print("\n");
                 }
             }
             break;

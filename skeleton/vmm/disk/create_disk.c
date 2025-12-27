@@ -21,7 +21,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // On se déplace à la fin et on écrit un octet nul pour 'étendre' le fichier
     if (fseek(f, size - 1, SEEK_SET) != 0) {
         perror("fseek");
         fclose(f);
