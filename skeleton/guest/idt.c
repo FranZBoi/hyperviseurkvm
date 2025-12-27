@@ -3,6 +3,7 @@
 #include "descriptors.h"
 #include "x86.h"
 #include "keyboard.h"
+#include "drivers/com1.h"
 
 #define GDT_KERNEL_CODE_SELECTOR 0x08
 

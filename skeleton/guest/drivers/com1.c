@@ -1,4 +1,3 @@
-#include "pmio.h"
 #include "com1.h"
 
 int init_serial() {
@@ -41,4 +40,10 @@ void write_serial(char a) {
    while (is_transmit_empty() == 0);
 
    outb(PORT,a);
+}
+
+void print(char* string){
+    for (const char *p = string; *p != '\0'; p++){
+        write_serial(*p);   
+    }
 }

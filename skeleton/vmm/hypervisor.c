@@ -16,34 +16,14 @@
 #include "gfx.h"
 #include "graphic_handler.h"
 #include <sys/stat.h>
-
-// REGISTRES POUR LE DISQUE IDE
-// Status register on the secondary bus (read-only)
-#define DISK_STATUS_REG 0x177
-// Command register on the secondary bus (write-only)
-#define DISK_CMD_REG 0x177
-// Base data register on secondary bus (write-only)
-#define DISK_DATA_BASE_REG 0x170
-// Hypercalls
-#define HYPERCALL_PORT 0x500
-
-// Hypercall shared buffer layout
-#define HYPERCALL_BUFSIZE      4096
-#define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   
+#include "hypercall.h"
+#include "disk_handler.h"
 
 bool done = false;
 
 // Paravirtualized disk 
 static int pv_diskfd = -1;
 static size_t pv_disksize = 0;
-
-// Hypercall IDs 
-#define HC_PRINT_ID        1
-#define HC_READ_SECTOR_ID  2
-#define HC_TIMER_ID        3
-#define HC_SPRITE_DEF_ID   4
-#define HC_SPRITE_VIS_ID   5
-#define HC_SPRITE_POS_ID   6
 
 sprite_t sprites[MAX_SPRITES];
 
@@ -71,33 +51,6 @@ static void process_pending_sprites(void)
     }
 }
 
-typedef struct {
-    uint32_t sector;
-    uint64_t buffer_ptr;
-} __attribute__((packed)) hc_disk_t;
-
-typedef struct {
-    uint32_t usec;
-} __attribute__((packed)) hc_timer_t;
-
-typedef struct {
-    uint8_t id;
-    uint32_t width;
-    uint32_t height;
-    uint64_t data_ptr;
-} __attribute__((packed)) hc_sprite_def_t;
-
-typedef struct {
-    uint8_t id;
-    uint8_t visible;
-} __attribute__((packed)) hc_sprite_vis_t;
-
-typedef struct {
-    uint8_t id;
-    uint32_t x;
-    uint32_t y;
-} __attribute__((packed)) hc_sprite_pos_t;
-
 // Variables globales pour l'hypercall buffer de l'affichage
 static uint8_t *hypercall_buffer = NULL;
 static uint64_t hypercall_buffer_gpa = 0; // Guest Physical Address
@@ -110,7 +63,6 @@ typedef struct {
 } thread_input_t;
 
 // Hypercall buffer pour le clavier
-// Keyboard shared page (separate from hypercall page)
 static uint8_t  *kbd_page = NULL;
 static uint64_t  kbd_page_gpa = 0;
 
@@ -131,7 +83,6 @@ static inline void kbd_publish(SDL_Keycode key)
     __sync_synchronize();
 }
 
-
 // Affichage graphique
 gfx_mode_t gfx_mode = {};
 volatile int graphic_state = 0;
@@ -144,47 +95,14 @@ bool COM1_config_done = 0;
 volatile int disk_state = 0;
 int disk_fd = -1;
 size_t disk_size = 0;
-int sector_count = 1;
-uint32_t lba_bits = 0;
-static uint16_t *sector_data; 
-static int sector_offset; 
 
-// MACHINE A ETATS POUR LA LECTURE DU DISQUE IDE
-state_t ide_states[] = {
-    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x01, 1, NULL }, // Commande de lecture
-    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Disk ready
-    { OP_WRITE, DISK_DATA_BASE_REG + 2, 0x1, 2, NULL }, // Sector count = 1
-    { OP_WRITE, DISK_DATA_BASE_REG+3, NULL, 2, NULL }, // LBA bits 0-7 (secteur faible)
-    { OP_WRITE, DISK_DATA_BASE_REG+4, NULL, 2, NULL }, // LBA bits 8-15
-    { OP_WRITE, DISK_DATA_BASE_REG+5, NULL, 2, NULL }, // LBA bits 16-23
-    { OP_WRITE, DISK_DATA_BASE_REG+6, NULL, 2, NULL }, // LBA bits 24-27 + flag LBA
-    { OP_WRITE_EQUAL, DISK_CMD_REG, 0x20, 2, NULL }, // Command: read sectors with retry
-    { OP_READ_INJECT, DISK_CMD_REG, 0x40, 2, NULL }, // Wait again for drive to be ready
-    { OP_READ_INJECT, DISK_DATA_BASE_REG, NULL, 2, NULL }, // Sending disk data
-    { OP_EMUL_END, 0, 0, 0, NULL }
-};
 // Buffer pour stocket la lecture d'un secteur du disque
 static uint8_t sector_buffer[512];
 
 // INTERRUPTIONS 
 int vmfd = -1;
 
-// LECTURE DU DISQUE IDE
-void read_sector(int sector) {
-    off_t offset = sector * 512;
-    
-    if (offset + 512 > disk_size) {
-        fprintf(stderr, "Sector %u out of bounds (disk_size=%zu)\n", sector, disk_size);
-        memset(sector_buffer, 0, 512);
-        return;
-    }
-    
-    ssize_t bytes_read = pread(disk_fd, sector_buffer, 512, offset);
-    if (bytes_read != 512) {
-        fprintf(stderr, "Failed to read sector %u (read %zd bytes)\n", sector, bytes_read);
-        memset(sector_buffer, 0, 512);
-    } 
-}
+
 
 // Convertit une adresse guest en adresse hôte
 void* guest_to_host(uint64_t guest_addr, uint8_t *mem, size_t ram_size) {
@@ -194,6 +112,98 @@ void* guest_to_host(uint64_t guest_addr, uint8_t *mem, size_t ram_size) {
         return NULL;
     }
     return mem + guest_addr;
+}
+
+
+
+void *vCPU_thread(void *arg) {
+    thread_input_t *args = (thread_input_t *)arg;
+    struct kvm_run *run = args->run;
+    int vcpufd = args->vcpufd;
+    uint8_t *mem = args->mem;         
+    size_t ram_size = args->ram_size; 
+    
+    while(!done){
+        // Runs the vCPU until encountering a VM_EXIT (blocking call)
+        if (ioctl(vcpufd, KVM_RUN, NULL) < 0)
+            err(1, "Error: KVM_RUN");
+        
+        switch (run->exit_reason) { // See struct kvm_run in "(6) Create a vCPU"
+            case KVM_EXIT_IO:
+                if (run->io.port == HYPERCALL_PORT && run->io.direction == KVM_EXIT_IO_OUT) {
+                    uint8_t *data = (uint8_t *)run + run->io.data_offset;
+                    uint16_t hc_id;
+                    
+                    if (run->io.size == 2) {
+                        hc_id = *(uint16_t *)data;
+                    } else if (run->io.size == 1) {
+                        hc_id = *(uint8_t *)data;
+                    } else {
+                        fprintf(stderr, "ERROR: Invalid hypercall size: %u\n", run->io.size);
+                        break;
+                    }
+                    
+                    hypercall_handler(hc_id, mem, ram_size);
+                    break;
+                }
+                // Port-Mapped I/O (PMIO)
+                if(run->io.port >= COM1_PORT && run->io.port <= COM1_PORT+5){
+                    // Serial port 
+                    serial_io_handler(run, &serial_state, &COM1_config_done);
+                }
+                if(run->io.port == GRAPHIC_DATA_BASE_REG || run->io.port == GRAPHIC_STATUS_REG || run->io.port == GRAPHIC_CMD_REG){
+                    // Affichage graphique
+                    graphic_io_handler(run, &graphic_state, &gfx_mode);
+                }
+                if(run->io.port >= DISK_DATA_BASE_REG && run->io.port <= DISK_STATUS_REG){
+                    disk_io_handler(run, disk_size, &disk_state, sector_buffer, disk_fd);
+                }
+                break;
+
+            case KVM_EXIT_MMIO:
+                // Memory-Mapped I/O (MMIO)
+                break;
+
+            case KVM_EXIT_HLT:
+                //munmap(mem, ram_size);
+                done = true;
+                break;
+
+            case KVM_EXIT_SHUTDOWN:
+            case KVM_EXIT_FAIL_ENTRY:
+            case KVM_EXIT_INTERNAL_ERROR:
+            default:
+                fprintf(stderr, "KVM error or unexpected exit: %d\n", run->exit_reason);
+                done = true;
+                break;
+        }
+    }
+    return NULL;
+}
+
+void inject_irq(int irq_number) {
+    if (vmfd < 0) return;
+
+    struct kvm_irq_level irq_level;
+    irq_level.irq = irq_number;
+    
+    // Niveau 1 (Actif)
+    irq_level.level = 1;
+    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
+        perror("KVM_IRQ_LINE high");
+        
+    // Niveau 0 (Inactif)
+    irq_level.level = 0;
+    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
+        perror("KVM_IRQ_LINE low");
+}
+
+void *timer_thread(void *arg) {
+    while (!done) {
+        usleep(33333); // 30fps 
+        inject_irq(0);  
+    }
+    return NULL;
 }
 
 void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
@@ -275,7 +285,7 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
             sprites[id].visible = false;
             sprites[id].x = 0;
             sprites[id].y = 0;
-
+    
             if (ctxt) {
                 SDL_Texture *tex = gfx_sprite_create(ctxt, pending_pixels[id], w, h);
                 if (tex) {
@@ -315,190 +325,6 @@ void hypercall_handler(uint16_t hc_id, uint8_t *mem, size_t ram_size)
             *hc_ret = (uint64_t)-100;
             break;
     }
-}
-
-
-
-void disk_io_handler(struct kvm_run *run, size_t disk_size, volatile int* disk_state){
-    state_t actual_state = ide_states[*disk_state];
-    
-    //printf("[DISK DEBUG] État: %d, Port: 0x%x, Direction: %s\n", *disk_state, run->io.port,run->io.direction == KVM_EXIT_IO_OUT ? "OUT" : "IN");
-    
-    if (actual_state.op == OP_WRITE_EQUAL) {
-        if (run->io.direction == KVM_EXIT_IO_OUT) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
-
-            switch (run->io.size) {
-                case 1: value = *(uint8_t *)addr; break;
-                case 2: value = *(uint16_t *)addr; break;
-                case 4: value = *(uint32_t *)addr; break;
-                default:
-                    fprintf(stderr, "Unsupported size\n");
-                    value = 0;
-                    break;
-            }
-
-            if(value == actual_state.value){
-                (*disk_state)++;
-
-                if(actual_state.value == 0x20){
-                    read_sector(lba_bits);
-                    sector_data = (uint16_t*)sector_buffer;
-                    sector_offset = 0;
-                }
-            }
-        }
-    }
-    else if(actual_state.op == OP_WRITE){
-        if (run->io.direction == KVM_EXIT_IO_OUT) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-            uint32_t value;
-
-            switch (run->io.size) {
-                case 1: value = *(uint8_t *)addr; break;
-                case 2: value = *(uint16_t *)addr; break;
-                case 4: value = *(uint32_t *)addr; break;
-                default: value = 0; break;
-            }
-
-            if(actual_state.port == DISK_DATA_BASE_REG + 2){
-                sector_count = value;
-            }
-            else if (actual_state.port == DISK_DATA_BASE_REG + 3) {
-                lba_bits = (lba_bits & 0xFFFFFF00) | value;
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 4) {
-                lba_bits = (lba_bits & 0xFFFF00FF) | (value << 8);
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 5) {
-                lba_bits = (lba_bits & 0xFF00FFFF) | (value << 16);
-            } else if (actual_state.port == DISK_DATA_BASE_REG + 6) {
-                lba_bits = (lba_bits & 0xF0FFFFFF) | ((value & 0x0F) << 24);
-            }
-
-            (*disk_state)++;
-        }
-    }
-    else if (actual_state.op == OP_READ_INJECT) {
-        if (run->io.direction == KVM_EXIT_IO_IN) {
-            uint8_t *addr = (uint8_t *)run + run->io.data_offset;
-
-            if(actual_state.port == DISK_DATA_BASE_REG){
-                uint16_t val = sector_data[sector_offset];
-                
-                *((uint16_t *)addr) = val;  
-                
-                sector_offset++;
-                if(sector_offset >= 256){
-                    (*disk_state)++;
-                }
-            }
-            else{
-                switch (run->io.size) {
-                    case 1: *addr = actual_state.value; break;
-                    case 2: *((uint16_t *)addr) = actual_state.value; break;
-                    case 4: *((uint32_t *)addr) = actual_state.value; break;
-                }
-                (*disk_state)++;
-            }
-        }
-    }
-
-    // Vérifier si c'est la fin de la lecture. Si oui, remettre la machine a états a 0
-    actual_state = ide_states[*disk_state];
-    if (actual_state.op == OP_EMUL_END) {
-        (*disk_state) = 0;
-    }
-}
-
-
-void *vCPU_thread(void *arg) {
-    thread_input_t *args = (thread_input_t *)arg;
-    struct kvm_run *run = args->run;
-    int vcpufd = args->vcpufd;
-    uint8_t *mem = args->mem;         
-    size_t ram_size = args->ram_size; 
-    
-    while(!done){
-        // Runs the vCPU until encountering a VM_EXIT (blocking call)
-        if (ioctl(vcpufd, KVM_RUN, NULL) < 0)
-            err(1, "Error: KVM_RUN");
-        
-        switch (run->exit_reason) { // See struct kvm_run in "(6) Create a vCPU"
-            case KVM_EXIT_IO:
-                if (run->io.port == HYPERCALL_PORT && run->io.direction == KVM_EXIT_IO_OUT) {
-                    uint8_t *data = (uint8_t *)run + run->io.data_offset;
-                    uint16_t hc_id;
-                    
-                    if (run->io.size == 2) {
-                        hc_id = *(uint16_t *)data;
-                    } else if (run->io.size == 1) {
-                        hc_id = *(uint8_t *)data;
-                    } else {
-                        fprintf(stderr, "ERROR: Invalid hypercall size: %u\n", run->io.size);
-                        break;
-                    }
-                    
-                    hypercall_handler(hc_id, mem, ram_size);
-                    break;
-                }
-                // Port-Mapped I/O (PMIO)
-                if(run->io.port >= COM1_PORT && run->io.port <= COM1_PORT+5){
-                    // Serial port 
-                    serial_io_handler(run, &serial_state, &COM1_config_done);
-                }
-                if(run->io.port == GRAPHIC_DATA_BASE_REG || run->io.port == GRAPHIC_STATUS_REG || run->io.port == GRAPHIC_CMD_REG){
-                    // Affichage graphique
-                    graphic_io_handler(run, &graphic_state, &gfx_mode);
-                }
-                if(run->io.port >= DISK_DATA_BASE_REG && run->io.port <= DISK_STATUS_REG){
-                    disk_io_handler(run, disk_size, &disk_state);
-                }
-                break;
-
-            case KVM_EXIT_MMIO:
-                // Memory-Mapped I/O (MMIO)
-                break;
-
-            case KVM_EXIT_HLT:
-                //munmap(mem, ram_size);
-                done = true;
-                break;
-
-            case KVM_EXIT_SHUTDOWN:
-            case KVM_EXIT_FAIL_ENTRY:
-            case KVM_EXIT_INTERNAL_ERROR:
-            default:
-                fprintf(stderr, "KVM error or unexpected exit: %d\n", run->exit_reason);
-                done = true;
-                break;
-        }
-    }
-    return NULL;
-}
-
-void inject_irq(int irq_number) {
-    if (vmfd < 0) return;
-
-    struct kvm_irq_level irq_level;
-    irq_level.irq = irq_number;
-    
-    // Niveau 1 (Actif)
-    irq_level.level = 1;
-    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
-        perror("KVM_IRQ_LINE high");
-        
-    // Niveau 0 (Inactif)
-    irq_level.level = 0;
-    if (ioctl(vmfd, KVM_IRQ_LINE, &irq_level) < 0)
-        perror("KVM_IRQ_LINE low");
-}
-
-void *timer_thread(void *arg) {
-    while (!done) {
-        usleep(33333); // 30fps 
-        inject_irq(0);  
-    }
-    return NULL;
 }
 
 
@@ -661,24 +487,22 @@ int main(int argc, char **argv)
     
     // Thread pour les interruptions timer
     pthread_t timer_th;
-    bool timer_done = false; 
-    if (pthread_create(&timer_th, NULL, timer_thread, &timer_done) != 0) {
+    if (pthread_create(&timer_th, NULL, timer_thread, NULL) != 0) {
         err(1, "pthread_create timer");
     }
 
     // Display loop
     while (!done) {
+
         SDL_Keycode key = gfx_keypressed();
 
         if (key == SDLK_ESCAPE) {
             printf("ESC key pressed: Leaving VM...\n");
             done = true;
-            timer_done = true;
         } else if (key != 0) {
             kbd_publish(key);
             inject_irq(1);
         }
-
 
         state_t actual_state = graphic_states[graphic_state];
         if (actual_state.op == OP_EMUL_END) {

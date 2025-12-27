@@ -1,7 +1,7 @@
 #ifndef COM1_H
 #define COM1_H
 
-#include "pmio.h"
+#include "../pmio.h"
 
 #define PORT 0x3F8  // Adresse I/O de COM1
 
@@ -20,5 +20,7 @@ int is_transmit_empty(void);
 
 // Envoie un octet sur le port série (bloquant si buffer plein)
 void write_serial(char a);
+
+void print(char* string);
 
 #endif /* SERIAL_H */
