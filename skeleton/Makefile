@@ -9,7 +9,6 @@ VMM_DIR   := vmm
 TOOLS_DIR := $(VMM_DIR)/disk
 
 DISK_IMG  ?= $(VMM_DIR)/disk.img
-# Taille en bytes (comme ton create_disk.c le demande)
 DISK_SIZE ?= 33554432
 
 CC      ?= gcc
@@ -67,8 +66,6 @@ insert-images: tools
 
 # ----------------------------
 # Run
-# NOTE: adapte la ligne ci-dessous selon la nouvelle signature de ton hyperviseur (partie 3),
-# typiquement en ajoutant $(DISK_IMG) comme argument "image disque".
 run: all disk
 	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin $(DISK_IMG) ./vmm/image.data
 
