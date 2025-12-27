@@ -85,20 +85,6 @@ static volatile uint32_t last_seq = 0;
 
 volatile uint32_t timer_ticks = 0;
 
-static void print_hex32(uint32_t v) {
-    static const char hexdigits[] = "0123456789ABCDEF";
-    char s[2 + 8 + 2]; // "0x" + 8 digits + "\n" + '\0' = 12
-    s[0] = '0';
-    s[1] = 'x';
-    for (int i = 0; i < 8; i++) {
-        int shift = 28 - 4 * i;
-        s[2 + i] = hexdigits[(v >> shift) & 0xF];
-    }
-    s[10] = '\n';
-    s[11] = '\0';
-    print(s);
-}
-
 // IRQ handler
 void irq_handler(uint32_t irq_number) {
     switch(irq_number) {
@@ -117,9 +103,6 @@ void irq_handler(uint32_t irq_number) {
                     c[0] = (char)last_key;
                     c[1] = '\0';
                     print(c);
-                    print("\n");
-                } else {
-                    print_hex32(last_key);
                 }
             }
             break;
@@ -1355,30 +1338,83 @@ uint32_t gpu_getpixel(uint32_t x, uint32_t y);
 ========================================
 FILE: ./Makefile
 ========================================
-# Top-level Makefile
+# Top-level Makefile (skeleton/Makefile)
 
-.PHONY: all guest vmm run clean
-RAMSIZE := 16777216
+.PHONY: all guest vmm tools disk insert insert-images run clean disk-clean
 
+RAMSIZE   ?= 16777216
+
+GUEST_DIR := guest
+VMM_DIR   := vmm
+TOOLS_DIR := $(VMM_DIR)/disk
+
+DISK_IMG  ?= $(VMM_DIR)/disk.img
+DISK_SIZE ?= 33554432
+
+CC      ?= gcc
+CFLAGS  ?= -O2 -Wall -Wextra
+
+TOOLS := $(TOOLS_DIR)/create_disk $(TOOLS_DIR)/disk_insert
+
+# ----------------------------
 # Build everything
-all: guest vmm
+all: guest vmm tools
 
-# Build guest binary
 guest:
-	$(MAKE) -C guest
+	$(MAKE) -C $(GUEST_DIR)
 
-# Build hypervisor
 vmm:
-	$(MAKE) -C vmm
+	$(MAKE) -C $(VMM_DIR)
 
-# Run the hypervisor, loading guest.bin
-run: all
-	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin ./vmm/image.data ./vmm/image.data
+# ----------------------------
+# Build host tools
+tools: $(TOOLS)
 
-# Clean everything
+$(TOOLS_DIR)/create_disk: $(TOOLS_DIR)/create_disk.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(TOOLS_DIR)/disk_insert: $(TOOLS_DIR)/disk_insert.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+# ----------------------------
+# Disk image creation
+disk: tools
+	$(TOOLS_DIR)/create_disk $(DISK_IMG) $(DISK_SIZE)
+
+disk-clean:
+	rm -f $(DISK_IMG)
+
+# ----------------------------
+# Insert a single file (generic target)
+# Usage: make insert FILE=path/to/img.raw OFFSET=1048576
+insert: tools
+	@test -n "$(FILE)" || (echo "FILE is required. Example: make insert FILE=img.raw OFFSET=0"; exit 2)
+	@test -n "$(OFFSET)" || (echo "OFFSET is required. Example: make insert FILE=img.raw OFFSET=0"; exit 2)
+	$(TOOLS_DIR)/disk_insert $(DISK_IMG) $(FILE) $(OFFSET)
+
+# Insert multiple files using IMAGE_SPECS="file@offset file@offset ..."
+# Example:
+# make insert-images IMAGE_SPECS="imgs/a.raw@0 imgs/b.raw@1048576"
+insert-images: tools
+	@test -n "$(IMAGE_SPECS)" || (echo "IMAGE_SPECS is required (e.g. \"a.raw@0 b.raw@512\")."; exit 2)
+	@set -e; \
+	for spec in $(IMAGE_SPECS); do \
+		f=$${spec%@*}; o=$${spec#*@}; \
+		echo "Inserting $$f at offset $$o into $(DISK_IMG)"; \
+		$(TOOLS_DIR)/disk_insert $(DISK_IMG) $$f $$o; \
+	done
+
+# ----------------------------
+# Run
+run: all disk
+	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin $(DISK_IMG) ./vmm/disk.img
+
+# ----------------------------
+# Clean
 clean:
-	$(MAKE) -C guest clean
-	$(MAKE) -C vmm clean
+	$(MAKE) -C $(GUEST_DIR) clean
+	$(MAKE) -C $(VMM_DIR) clean
+	rm -f $(TOOLS)
 
 
 ========================================
@@ -1416,6 +1452,8 @@ FILE: ./vmm/hypervisor.c
 // Hypercall shared buffer layout
 #define HYPERCALL_BUFSIZE      4096
 #define HYPERCALL_RET_OFFSET   (HYPERCALL_BUFSIZE - 8)   
+
+bool done = false;
 
 // Paravirtualized disk 
 static int pv_diskfd = -1;
@@ -1490,7 +1528,7 @@ typedef struct {
     struct kvm_run *run;
     int vcpufd;
     uint8_t *mem;        
-    size_t ram_size;     
+    size_t ram_size;   
 } thread_input_t;
 
 // Hypercall buffer pour le clavier
@@ -1801,7 +1839,6 @@ void *vCPU_thread(void *arg) {
     int vcpufd = args->vcpufd;
     uint8_t *mem = args->mem;         
     size_t ram_size = args->ram_size; 
-    bool done = false;
     
     while(!done){
         // Runs the vCPU until encountering a VM_EXIT (blocking call)
@@ -1879,8 +1916,7 @@ void inject_irq(int irq_number) {
 }
 
 void *timer_thread(void *arg) {
-    bool *done = (bool *)arg;
-    while (!(*done)) {
+    while (!done) {
         usleep(33333); // 30fps 
         inject_irq(0);  
     }
@@ -2053,7 +2089,6 @@ int main(int argc, char **argv)
     }
 
     // Display loop
-    bool done = false;
     while (!done) {
         SDL_Keycode key = gfx_keypressed();
 
@@ -2363,7 +2398,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // On se déplace à la fin et on écrit un octet nul pour 'étendre' le fichier
     if (fseek(f, size - 1, SEEK_SET) != 0) {
         perror("fseek");
         fclose(f);
@@ -2372,6 +2406,115 @@ int main(int argc, char *argv[]) {
 
     fputc(0, f);
     fclose(f);
+    return 0;
+}
+
+
+========================================
+FILE: ./vmm/disk/disk_insert.c
+========================================
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <errno.h>
+#include <string.h>
+
+static int64_t file_size(FILE *f) {
+    if (fseek(f, 0, SEEK_END) != 0) return -1;
+    long s = ftell(f);
+    if (s < 0) return -1;
+    if (fseek(f, 0, SEEK_SET) != 0) return -1;
+    return (int64_t)s;
+}
+
+int main(int argc, char *argv[]) {
+    if (argc != 4) {
+        fprintf(stderr, "Usage: %s <disk.img> <payload.bin> <offset_bytes>\n", argv[0]);
+        fprintf(stderr, "Example: %s disk.img img.raw 1048576\n", argv[0]);
+        fprintf(stderr, "Example: %s disk.img img.raw 0x200 (hex ok)\n", argv[0]);
+        return 1;
+    }
+
+    const char *disk_path = argv[1];
+    const char *payload_path = argv[2];
+
+    errno = 0;
+    uint64_t offset = strtoull(argv[3], NULL, 0);
+    if (errno != 0) {
+        fprintf(stderr, "Invalid offset: %s (%s)\n", argv[3], strerror(errno));
+        return 1;
+    }
+
+    FILE *disk = fopen(disk_path, "r+b");  
+    if (!disk) {
+        perror("fopen(disk)");
+        return 1;
+    }
+
+    FILE *payload = fopen(payload_path, "rb");
+    if (!payload) {
+        perror("fopen(payload)");
+        fclose(disk);
+        return 1;
+    }
+
+    int64_t disk_sz = file_size(disk);
+    int64_t payload_sz = file_size(payload);
+    if (disk_sz < 0 || payload_sz < 0) {
+        perror("file_size");
+        fclose(payload);
+        fclose(disk);
+        return 1;
+    }
+
+    if (offset > (uint64_t)disk_sz) {
+        fprintf(stderr, "Error: offset (%llu) is beyond disk size (%lld)\n",
+                (unsigned long long)offset, (long long)disk_sz);
+        fclose(payload);
+        fclose(disk);
+        return 1;
+    }
+
+    if ((uint64_t)payload_sz > (uint64_t)disk_sz - offset) {
+        fprintf(stderr, "Error: payload (%lld bytes) doesn't fit at offset %llu (disk size %lld)\n",
+                (long long)payload_sz, (unsigned long long)offset, (long long)disk_sz);
+        fclose(payload);
+        fclose(disk);
+        return 1;
+    }
+
+    if (fseek(disk, (long)offset, SEEK_SET) != 0) {
+        perror("fseek(disk)");
+        fclose(payload);
+        fclose(disk);
+        return 1;
+    }
+
+    unsigned char buf[64 * 1024];
+    while (1) {
+        size_t r = fread(buf, 1, sizeof(buf), payload);
+        if (r > 0) {
+            size_t w = fwrite(buf, 1, r, disk);
+            if (w != r) {
+                perror("fwrite(disk)");
+                fclose(payload);
+                fclose(disk);
+                return 1;
+            }
+        }
+        if (r < sizeof(buf)) {
+            if (ferror(payload)) {
+                perror("fread(payload)");
+                fclose(payload);
+                fclose(disk);
+                return 1;
+            }
+            break; 
+        }
+    }
+
+    fclose(payload);
+    fclose(disk);
     return 0;
 }
 

@@ -22,6 +22,9 @@
 
 #define HYPERCALL_BUF_GPA (GUEST_RAM_SIZE - 4096u)
 
+#define IMAGE_SIZE_X 365
+#define IMAGE_SIZE_Y 175
+
 static volatile uint8_t  * const hc_buffer = (volatile uint8_t*)HYPERCALL_BUF_GPA;
 static volatile uint64_t * const hc_ret    = (volatile uint64_t*)(HYPERCALL_BUF_GPA + HYPERCALL_RET_OFFSET);
 
@@ -370,7 +373,7 @@ static void load_rgb24_image_to_pixels_paravirt(uint32_t width, uint32_t height,
 
 void demo_bouncing_images_4x(void)
 {
-    enum { IMG_W = 500, IMG_H = 500 };
+    enum { IMG_W = IMAGE_SIZE_X, IMG_H = IMAGE_SIZE_Y };
     enum { SPR_COUNT = 4 };
 
     const uint32_t screen_w = 1920;
@@ -438,7 +441,7 @@ void guest_main() {
     // Initialisation GPU
     gpu_init_mode(1920, 1080, 60);
 
-    draw_image_paravirt(500, 500);
+    draw_image_paravirt(IMAGE_SIZE_X, IMAGE_SIZE_Y);
 
     demo_bouncing_images_4x();
 

@@ -66,8 +66,8 @@ insert-images: tools
 
 # ----------------------------
 # Run
-run: all disk
-	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin $(DISK_IMG) ./vmm/image.data
+run: all 
+	./vmm/hypervisor $(RAMSIZE) ./guest/guest.bin $(DISK_IMG) $(DISK_IMG)
 
 # ----------------------------
 # Clean
