@@ -2,7 +2,7 @@
 #include "idt.h"
 #include "x86.h"
 #include "pmio.h"
-#include "drivers/com1.h"
+#include "drivers/serial.h"
 #include "drivers/disk.h"
 #include "drivers/gpu.h"
 #include "drivers/hypercall.h"

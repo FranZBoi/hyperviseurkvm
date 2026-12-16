@@ -1,7 +1,7 @@
 #include "gpu.h"
 #include "../pmio.h"
 #include "disk.h"
-#include "com1.h"
+#include "serial.h"
 
 // Variables globales (structure de config)
 gpu_mode_t gpu_mode = {640, 480, 60}; // Par défaut

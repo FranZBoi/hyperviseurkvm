@@ -1,5 +1,5 @@
 #include "hypercall.h"
-#include "com1.h"
+#include "serial.h"
 
 uint64_t hypercall(uint16_t id, void* params, uint32_t size)
 {

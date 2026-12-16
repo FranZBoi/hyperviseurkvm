@@ -1,4 +1,4 @@
-#include "com1.h"
+#include "serial.h"
 
 int init_serial() {
    outb(PORT + 1, 0x00);    // Disable all interrupts

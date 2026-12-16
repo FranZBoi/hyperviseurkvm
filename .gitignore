@@ -60,3 +60,6 @@ dkms.conf
 guest.bin
 hypervisor
 .vscode
+# Outils disque compilés
+vmm/disk/create_disk
+vmm/disk/disk_insert

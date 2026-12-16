@@ -1,5 +1,5 @@
 #include "disk.h"
-#include "com1.h"
+#include "serial.h"
 #include "hypercall.h"
 
 void read_sector(int n, void *buffer) {

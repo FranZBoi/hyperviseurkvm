@@ -1,4 +1,4 @@
-# Top-level Makefile (skeleton/Makefile)
+# Makefile principal
 
 .PHONY: all guest vmm tools disk insert insert-images run clean disk-clean
 

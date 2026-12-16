@@ -2,7 +2,7 @@
 #include "drivers/hypercall.h"
 #include "idt.h"
 #include "drivers/gpu.h"
-#include "drivers/com1.h"
+#include "drivers/serial.h"
 #include "drivers/disk.h"
 
 void draw_diagonal_gradient(uint32_t width, uint32_t height) {

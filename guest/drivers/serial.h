@@ -1,5 +1,5 @@
-#ifndef COM1_H
-#define COM1_H
+#ifndef SERIAL_H
+#define SERIAL_H
 
 #include "../pmio.h"
 
